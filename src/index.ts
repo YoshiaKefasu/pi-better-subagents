@@ -27,7 +27,7 @@ import { inChildSessionContext } from "./child-context.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { GroupJoinManager } from "./group-join.js";
-import { applyResumeModel, isolationParam, resolveAgentInvocationConfig } from "./invocation-config.js";
+import { applyResumeModel, isolationParam, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "./invocation-config.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
 import { parseModelChain } from "./model-fallback-chain.js";
@@ -2156,7 +2156,12 @@ Terse command-style prompts produce shallow, generic work.
           // config-specified: silent fallback to parent
         } else {
           model = resolved;
-          if (chain.length > 1) modelFallbacks = chain.slice(1);
+          // params.model 指定時も frontmatter 連鎖を重複排除して連結
+          // （明示モデルの即死でフォールバック不能にならないため）。
+          modelFallbacks = resolveModelWithFrontmatterFallbacks(
+            resolvedConfig.modelInput,
+            customConfig?.model,
+          );
         }
       }
 

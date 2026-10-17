@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyRetryFailure, isUsageLimitError, parseModelChain, parseRetryDelaySeconds, RETRY_DELAY_FALLBACK_THRESHOLD_S } from "../src/model-fallback-chain.js";
+import { classifyRetryFailure, isUpstreamUnreachableError, isUsageLimitError, parseModelChain, parseRetryDelaySeconds, RETRY_DELAY_FALLBACK_THRESHOLD_S } from "../src/model-fallback-chain.js";
 
 describe("parseModelChain", () => {
   it("splits on commas and trims entries", () => {
@@ -196,5 +196,38 @@ describe("実データ5件の分類（仕様通り）", () => {
   it("境界 1800s → 自前リトライ、1801s → フォールバック", () => {
     expect(classifyRetryFailure("Server requested 1800s retry delay (max: 12s). 503 auth_unavailable: ...")).toBe("own-retry");
     expect(classifyRetryFailure("Server requested 1801s retry delay (max: 12s). 503 auth_unavailable: ...")).toBe("fallback");
+  });
+});
+
+describe("ストリーム瞬断 → フォールバック（新規）", () => {
+  // 実測: 上流が finish_reason を1チャンクも返さずにストリームを切断し、
+  // classifyRetryFailure が "as-is" のままフォールバックへ降りず即死していた。
+  const STREAM_CLOSED =
+    "upstream stream closed before any chunk carried finish_reason";
+  const STREAM_IDLE_TIMEOUT = "stream idle timeout after 180000ms";
+  const INCOMPLETE_SSE = "incomplete sse data frame: unexpected EOF";
+
+  it("upstream stream closed before any chunk carried finish_reason → フォールバック", () => {
+    expect(classifyRetryFailure(STREAM_CLOSED)).toBe("fallback");
+  });
+
+  it("stream idle timeout → フォールバック", () => {
+    expect(classifyRetryFailure(STREAM_IDLE_TIMEOUT)).toBe("fallback");
+  });
+
+  it("incomplete sse data frame → フォールバック", () => {
+    expect(classifyRetryFailure(INCOMPLETE_SSE)).toBe("fallback");
+  });
+
+  it("上流到達不能系（isUpstreamUnreachableError）として拾われる", () => {
+    expect(isUpstreamUnreachableError(STREAM_CLOSED)).toBe(true);
+    expect(isUpstreamUnreachableError(STREAM_IDLE_TIMEOUT)).toBe(true);
+    expect(isUpstreamUnreachableError(INCOMPLETE_SSE)).toBe(true);
+    // 使用制限（usage-limit）側には混入しない。
+    expect(isUsageLimitError(STREAM_CLOSED)).toBe(false);
+  });
+
+  it("無関係な通常のエラーは従来どおり as-is", () => {
+    expect(classifyRetryFailure("Connection error.")).toBe("as-is");
   });
 });

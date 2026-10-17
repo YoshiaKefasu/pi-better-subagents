@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveAgentInvocationConfig } from "../src/invocation-config.js";
+import { resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "../src/invocation-config.js";
 import type { AgentConfig } from "../src/types.js";
 
 function makeConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
@@ -157,5 +157,49 @@ describe("resolveAgentInvocationConfig — model and thinking overrides", () => 
     );
 
     expect(resolved.overridden).toBeUndefined();
+  });
+});
+
+describe("resolveModelWithFrontmatterFallbacks", () => {
+  // params.model 明示時は modelInput が frontmatter を含まないため、
+  // frontmatter 連鎖が丸ごと落ちて pendingFallbacks が空になる（即死原因）。
+  // helper は実行モデルの後ろへ frontmatter 連鎖を重複排除して連結する。
+  it("appends the frontmatter chain after a single explicit model", () => {
+    expect(
+      resolveModelWithFrontmatterFallbacks("provider/A", "provider/B, provider/C"),
+    ).toEqual(["provider/B", "provider/C"]);
+  });
+
+  it("dedupes frontmatter entries already present in the explicit chain", () => {
+    // 呼び出し側 "A, B" + frontmatter "B, C" → ["B", "C"]（B は2回目を skip）。
+    expect(
+      resolveModelWithFrontmatterFallbacks(
+        "provider/A, provider/B",
+        "provider/B, provider/C",
+      ),
+    ).toEqual(["provider/B", "provider/C"]);
+  });
+
+  it("never falls back to the model that is already executing", () => {
+    // frontmatter 先頭が実行モデルと同一でも候補に入らない。
+    expect(
+      resolveModelWithFrontmatterFallbacks("provider/A", "provider/A, provider/C"),
+    ).toEqual(["provider/C"]);
+  });
+
+  it("keeps the legacy slice(1) behavior when no param model was given", () => {
+    // params 未指定時は modelInput が frontmatter 連鎖そのもの → 従来同様 tail のみ。
+    expect(
+      resolveModelWithFrontmatterFallbacks(
+        "provider/B, provider/C",
+        "provider/B, provider/C",
+      ),
+    ).toEqual(["provider/C"]);
+  });
+
+  it("returns undefined when there is nothing to fall back to", () => {
+    expect(resolveModelWithFrontmatterFallbacks("provider/A", undefined)).toBeUndefined();
+    expect(resolveModelWithFrontmatterFallbacks("provider/A", "")).toBeUndefined();
+    expect(resolveModelWithFrontmatterFallbacks(undefined, undefined)).toBeUndefined();
   });
 });

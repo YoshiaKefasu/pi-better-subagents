@@ -16,7 +16,7 @@ import {
   resolveTypeIn,
 } from "./agent-types.js";
 import { loadCustomAgents } from "./custom-agents.js";
-import { applyResumeModel, isolationParam, resolveAgentInvocationConfig } from "./invocation-config.js";
+import { applyResumeModel, isolationParam, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "./invocation-config.js";
 import { parseModelChain } from "./model-fallback-chain.js";
 import { resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
@@ -273,7 +273,12 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           if (invocation.modelFromParams) return textResult(resolvedModel, true);
         } else {
           model = resolvedModel;
-          if (chain.length > 1) modelFallbacks = chain.slice(1);
+          // params.model 指定時も frontmatter 連鎖を重複排除して連結（top-level
+          // Agent ツールと同一動作。パイプライン整合性）。
+          modelFallbacks = resolveModelWithFrontmatterFallbacks(
+            invocation.modelInput,
+            config?.model,
+          );
         }
       }
 

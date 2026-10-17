@@ -36,6 +36,7 @@ import { existsSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentManager } from "../agent-manager.js";
 import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
+import { resolveModelWithFrontmatterFallbacks } from "../invocation-config.js";
 import { parseModelChain } from "../model-fallback-chain.js";
 import { resolveModel } from "../model-resolver.js";
 import { checkModelScope } from "../model-scope.js";
@@ -214,7 +215,9 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
           if (request.model !== undefined) return { ok: false, error: resolved };
         } else {
           model = resolved;
-          if (chain.length > 1) modelFallbacks = chain.slice(1);
+          // request.model 指定時も frontmatter 連鎖を重複排除して連結
+          // （Agent ツール / nested と同一動作。パイプライン整合性 #2211）。
+          modelFallbacks = resolveModelWithFrontmatterFallbacks(modelInput, config?.model);
         }
       }
 

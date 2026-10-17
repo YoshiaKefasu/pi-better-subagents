@@ -202,6 +202,12 @@ const UPSTREAM_UNREACHABLE_PATTERNS: RegExp[] = [
   /upstream[\s_-]*unreachable/,
   /provider[\s_-]*unreachable/,
   /bad[\s_-]*gateway/,
+  // ストリーム瞬断系（実測: 上流が finish_reason を返さずに切断→即死していた）。
+  // 502/503 と同じ「同じモデルで粘っても通る見込みが薄い」上流側障害として扱い、
+  // classifyRetryFailure で "fallback" に落とす。
+  /closed\s+before\s+any\s+chunk\s+carried\s+finish[_\s-]*reason/,
+  /stream[\s_-]+idle[\s_-]+timeout/,
+  /incomplete[\s_-]+sse[\s_-]+data[\s_-]+frame/,
 ];
 
 /** 上流到達不能（502 系・unreachable 系）と断定できる場合のみ true。 */

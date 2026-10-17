@@ -134,6 +134,34 @@ export function resolveAgentInvocationConfig(
 }
 
 /**
+ * 実行モデルの後ろへフォールバック候補を連結する（全 spawn 経路共通の helper）。
+ *
+ * `modelInput`（params.model が優先された実効連鎖）の先頭が実行モデル、残りが
+ * フォールバック先。ここへフロントマター `model:` の連鎖を重複排除して足す —
+ * params.model が指定された瞬間、frontmatter 連鎖は modelInput に現れず
+ * 完全に落ちていた（明示モデルの即死でフォールバック不能になる原因）。
+ *
+ * パラメータ未指定時は modelInput がすでに frontmatter 連鎖なので全員が
+ * seen に吸收され、従来の `chain.slice(1)` と同値になる（挙動変化なし）。
+ * 実行モデル自身（chain[0]）も候補から除外する — 既に死んだ同じモデルへは
+ * 降りない。空になる場合は undefined（呼び出し側は「フォールバック無し」扱い）。
+ */
+export function resolveModelWithFrontmatterFallbacks(
+  modelInput: string | undefined,
+  frontmatterModel: string | undefined,
+): string[] | undefined {
+  const chain = parseModelChain(modelInput ?? "");
+  const seen = new Set<string>(chain.length > 0 ? [chain[0]] : []);
+  const fallbacks: string[] = [];
+  for (const entry of [...chain.slice(1), ...parseModelChain(frontmatterModel ?? "")]) {
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    fallbacks.push(entry);
+  }
+  return fallbacks.length > 0 ? fallbacks : undefined;
+}
+
+/**
  * resume 時に live session のモデルを有効値へ合わせる。優先順位は新規 spawn
  * （agent-runner の resolveDefaultModel）と同じ: 明示指定 > frontmatter > 親モデル。
  * thinking が無条件に再適用されるのと対称にするためのもので、これが無いと
