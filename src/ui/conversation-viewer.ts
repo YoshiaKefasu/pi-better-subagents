@@ -10,6 +10,7 @@ import { type Component, Input, Markdown, type MarkdownOptions, type MarkdownThe
 import { renderAgentName } from "../agent-color.js";
 import { extractText } from "../context.js";
 import { NESTED_TODO_TOOL_NAME } from "../nested-todos.js";
+import { describeToolInput } from "../tool-input.js";
 import type { AgentRecord, ResultDisplayMode, ViewerMarkdownMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent } from "../usage.js";
 import type { Theme } from "./agent-widget.js";
@@ -559,6 +560,9 @@ export class ConversationViewer implements Component {
     }
 
     const mode = this.markdownMode();
+    // collapsed では result 本文を隠すため、代わりにツール入力（呼び出し内容）を
+    // 1行要約で表示する。full では従来どおり名前のみ。
+    const collapsedResults = this.resultDisplayMode() === "collapsed";
     // toolCallId → ツール名の逆引き表。toolResult がツール名を持たない形状
     // (toolUseId のみ) でも `subagent_todo` 例外を判定できるよう先に走査する。
     // read専用の線形走査で、既存の描画コストに対する追加は無視できる。
@@ -588,11 +592,14 @@ export class ConversationViewer implements Component {
         }
       } else if (msg.role === "assistant") {
         const textParts: string[] = [];
-        const toolCalls: string[] = [];
+        const toolCalls: { label: string; args: unknown }[] = [];
         for (const c of msg.content) {
           if (c.type === "text" && c.text) textParts.push(c.text);
           else if (c.type === "toolCall") {
-            toolCalls.push((c as any).name ?? (c as any).toolName ?? "unknown");
+            toolCalls.push({
+              label: (c as any).name ?? (c as any).toolName ?? "unknown",
+              args: (c as any).arguments ?? (c as any).input,
+            });
           }
         }
         if (needsSeparator) lines.push(th.fg("dim", "───"));
@@ -603,14 +610,16 @@ export class ConversationViewer implements Component {
             ? this.rawLines(text, width, false)
             : this.markdownLines(msg, text, width, false)));
         }
-        for (const name of toolCalls) {
-          lines.push(truncateToWidth(th.fg("muted", `  [Tool: ${name}]`), width));
+        for (const call of toolCalls) {
+          const input = collapsedResults ? describeToolInput(call.args) : undefined;
+          const label = input ? `[Tool: ${call.label}] ${input}` : `[Tool: ${call.label}]`;
+          lines.push(truncateToWidth(th.fg("muted", `  ${label}`), width));
         }
       } else if (msg.role === "toolResult") {
         // `subagent_todo` 専用の例外 (ハードコード、設定化しない): collapsed
         // でも子の進捗 (ToDo一覧・状態遷移) が親から読めるよう結果を展開する。
         // 他ツールは設計通り折りたたみのまま。表示形式は full 時と同一。
-        if (this.resultDisplayMode() === "collapsed" && resolveToolResultName(msg, toolNames) !== NESTED_TODO_TOOL_NAME) continue;
+        if (collapsedResults && resolveToolResultName(msg, toolNames) !== NESTED_TODO_TOOL_NAME) continue;
         const { text, elided } = capResult(extractText(msg.content).trim());
         if (!text) continue;
         if (needsSeparator) lines.push(th.fg("dim", "───"));

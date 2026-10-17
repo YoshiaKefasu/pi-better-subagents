@@ -734,6 +734,54 @@ describe("getAgentConversation", () => {
     expect(out).not.toContain("[Assistant]:");
     expect(out).toContain("[Tool Calls]:\n  Tool: search");
   });
+
+  // collapsed（Viewer results = collapsed）: result 本文を隠し、代わりにツール入力を
+  // 1行要約で示す。subagent_todo の例外は viewer と同一（子の進捗は読める）。full は従来どおり。
+  describe("collapsed result display", () => {
+    it("hides tool result bodies and summarizes the tool input on the call line", () => {
+      const out = getAgentConversation(
+        fakeSession([
+          { role: "assistant", content: [
+            { type: "toolCall", name: "bash", arguments: { command: "npm test" } },
+            { type: "toolCall", name: "read", input: { path: "/src/a.ts" } },
+          ] },
+          { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "huge output" }] },
+          { role: "toolResult", toolName: "read", content: [{ type: "text", text: "file bytes" }] },
+        ]),
+        "collapsed",
+      );
+
+      expect(out).toContain("Tool: bash — command: npm test");
+      expect(out).toContain("Tool: read — path: /src/a.ts");
+      expect(out).not.toContain("[Tool Result");
+      expect(out).not.toContain("huge output");
+      expect(out).not.toContain("file bytes");
+    });
+
+    it("still shows subagent_todo results (the viewer's collapsed exception)", () => {
+      const out = getAgentConversation(
+        fakeSession([
+          { role: "toolResult", toolName: "subagent_todo", content: [{ type: "text", text: "Todos (1):\n[~] (t1) work" }] },
+        ]),
+        "collapsed",
+      );
+      expect(out).toContain("[Tool Result (subagent_todo)]");
+      expect(out).toContain("[~] (t1) work");
+    });
+
+    it("full (default) keeps bare tool names and result bodies", () => {
+      const session = fakeSession([
+        { role: "assistant", content: [{ type: "toolCall", name: "bash", arguments: { command: "npm test" } }] },
+        { role: "toolResult", toolName: "bash", content: [{ type: "text", text: "the output" }] },
+      ]);
+      const out = getAgentConversation(session);
+      expect(out).toContain("[Tool Calls]:\n  Tool: bash\n");
+      expect(out).not.toContain("command: npm test");
+      expect(out).toContain("[Tool Result (bash)]: the output");
+      // 明示指定でも同値。
+      expect(getAgentConversation(session, "full")).toBe(out);
+    });
+  });
 });
 
 // ─── tool scoping (issues #47, #125) ─────────────────────────────────────

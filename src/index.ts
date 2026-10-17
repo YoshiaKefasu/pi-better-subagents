@@ -33,9 +33,10 @@ import { runMentionClone } from "./mention-clone.js";
 import { parseModelChain } from "./model-fallback-chain.js";
 import { describeModel, type ModelRegistry, resolveModel } from "./model-resolver.js";
 import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
-import { resolveNestedTodoKey } from "./nested-todos.js";
+import { buildTodosHeaderBlock, resolveNestedTodoKey } from "./nested-todos.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, findOutputFile, getOutputTranscriptDefault, materializeSessionFromOutputFile, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
+import { applyResultRange } from "./result-range.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { ARCHIVE_DIR_NAME, archiveAgeMs, archiveSessions, DEFAULT_ARCHIVE_AGE_HOURS, DEFAULT_ARCHIVE_ENABLED, readArchiveConfig } from "./session-archive.js";
@@ -3033,6 +3034,14 @@ Terse command-style prompts produce shallow, generic work.
           description: "If true, include the agent's full conversation (messages + tool calls). Default: false.",
         }),
       ),
+      limit: Type.Optional(Type.Integer({
+        minimum: 1,
+        description: "Maximum number of result lines to return. Counted backwards from the latest line.",
+      })),
+      offset: Type.Optional(Type.Integer({
+        minimum: 1,
+        description: "Skip this many latest lines before taking limit lines (1-indexed: 1 = start from the very latest line). Default: 1.",
+      })),
     }),
     execute: async (_toolCallId, params, signal, _onUpdate, _ctx) => {
       const record = resolveAgentRef(params.agent_id);
@@ -3074,12 +3083,20 @@ Terse command-style prompts produce shallow, generic work.
         `Type: ${displayName} | Status: ${record.status}${getStatusNote(record.status)} | ${statsParts.join(" | ")}\n` +
         `Description: ${record.description}\n\n`;
 
+      // 対象エージェントが subagent_todo を使っていた場合、ステータスヘッダー直後に
+      // ToDo 一覧を自動で添える（未使用なら従来どおり）。
+      const todosBlock = buildTodosHeaderBlock(record);
+      if (todosBlock) output += `${todosBlock}\n\n`;
+
       if (record.status === "running") {
         output += "Agent is still running. Use wait: true or check back later.";
       } else if (record.status === "error") {
         output += `Error: ${record.error}${partialOutputSuffix(record)}`;
       } else {
-        output += record.result?.trim() || "No output.";
+        output += applyResultRange(record.result?.trim() || "No output.", {
+          offset: params.offset,
+          limit: params.limit,
+        });
       }
 
       // Mark result as consumed — suppresses the completion notification
@@ -3090,7 +3107,7 @@ Terse command-style prompts produce shallow, generic work.
 
       // Verbose: include full conversation
       if (params.verbose && record.session) {
-        const conversation = getAgentConversation(record.session);
+        const conversation = getAgentConversation(record.session, getResultDisplay());
         if (conversation) {
           output += `\n\n--- Agent Conversation ---\n${conversation}`;
         }

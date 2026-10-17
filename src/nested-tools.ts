@@ -20,12 +20,14 @@ import { applyResumeModel, isolationParam, resolveAgentInvocationConfig } from "
 import { parseModelChain } from "./model-fallback-chain.js";
 import { resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
+import { buildTodosHeaderBlock } from "./nested-todos.js";
 import {
   createOutputFilePath,
   getOutputTranscriptDefault,
   streamToOutputFile,
   writeInitialEntry,
 } from "./output-file.js";
+import { applyResultRange, type ResultRange } from "./result-range.js";
 import { getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import type {
   AgentConfig,
@@ -128,21 +130,33 @@ function ownsRecord(record: AgentRecord | undefined, parentAgentId: string): rec
  */
 type ResultPosition = "inline" | "fetched";
 
-function formatRecord(record: AgentRecord, position: ResultPosition): string {
+function formatRecord(record: AgentRecord, position: ResultPosition, range?: ResultRange): string {
+  // subagent_todo を使った子は、ステータスの直後（本文 result の前）に ToDo 一覧を
+  // 添える（未使用なら undefined ＝ 従来どおり）。running 中のポーリングでも進捗が読める。
+  const todosBlock = buildTodosHeaderBlock(record);
+  /** head（ステータス）の直後に todos を挿入し、body（result 本文）を最後に付ける。 */
+  const compose = (head: string, body: string): string => {
+    const headWithTodos = todosBlock ? `${head}\n\n${todosBlock}` : head;
+    return `${headWithTodos}\n\n${body}`;
+  };
   if (record.status === "error") {
-    return `Agent failed: ${record.error ?? "unknown error"}${partialOutputSuffix(record)}`;
+    const head = `Agent failed: ${record.error ?? "unknown error"}${partialOutputSuffix(record)}`;
+    return todosBlock ? `${head}\n\n${todosBlock}` : head;
   }
   if (record.status === "queued" || record.status === "running") {
-    return `Agent ${record.id} is ${record.status}.`;
+    const head = `Agent ${record.id} is ${record.status}.`;
+    return todosBlock ? `${head}\n\n${todosBlock}` : head;
   }
   // A truncated run must not read as a finished one. The top-level path carries
   // this in its result headline; a nested result has no headline, so the note
   // leads — appended, it would look like part of the child's own output.
-  const text = record.result?.trim() || record.error?.trim() || "No output.";
+  const text = applyResultRange(record.result?.trim() || record.error?.trim() || "No output.", range);
   const note = position === "inline"
     ? getForegroundOutcomeNote(record.status)
     : getStatusNote(record.status);
-  return note ? `Nested agent${note}.\n\n${text}` : text;
+  // ヘッダ（note）が無い通常完了は ToDo を本文の前に置く（仕様: ステータス直後・本文の前）。
+  if (note) return compose(`Nested agent${note}.`, text);
+  return todosBlock ? `${todosBlock}\n\n${text}` : text;
 }
 
 /** Build child-safe orchestration tools scoped to one parent agent instance. */
@@ -394,6 +408,14 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
     parameters: Type.Object({
       agent_id: Type.String(),
       wait: Type.Optional(Type.Boolean()),
+      limit: Type.Optional(Type.Integer({
+        minimum: 1,
+        description: "Maximum number of result lines to return. Counted backwards from the latest line.",
+      })),
+      offset: Type.Optional(Type.Integer({
+        minimum: 1,
+        description: "Skip this many latest lines before taking limit lines (1-indexed: 1 = start from the very latest line). Default: 1.",
+      })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const record = context.manager.getRecord(params.agent_id);
@@ -410,7 +432,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         }
         if (record.promise) await abortable(record.promise, signal);
       }
-      return textResult(formatRecord(record, "fetched"), record.status === "error");
+      return textResult(formatRecord(record, "fetched", { offset: params.offset, limit: params.limit }), record.status === "error");
     },
   });
 

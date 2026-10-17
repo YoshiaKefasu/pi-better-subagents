@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agent-manager.js";
 import {
+  buildTodosHeaderBlock,
   createNestedTodoTool,
   dropNestedTodos,
   getUnfinishedTodos,
@@ -209,6 +210,41 @@ describe("subagent_todo — tool behavior", () => {
     dropNestedTodos("agent-c");
     expect(peekNestedTodos("agent-c")).toEqual([]);
     expect(peekNestedTodos("agent-d")).toHaveLength(1);
+  });
+
+  it("buildTodosHeaderBlock: ToDo 未使用なら undefined（従来どおりの出力）", () => {
+    expect(buildTodosHeaderBlock({ id: "never-used" })).toBeUndefined();
+  });
+
+  it("buildTodosHeaderBlock: 使用済みなら仕様フォーマットのブロックを返す", async () => {
+    const manager = makeFakeManager();
+    const tool = subagent(manager, "a-7");
+    await exec(tool, {
+      op: "set",
+      todos: [
+        { content: "タスク1", status: "completed" },
+        { content: "タスク2", status: "in_progress" },
+        { content: "タスク3" },
+      ],
+    });
+
+    const block = buildTodosHeaderBlock({ id: "a-7" });
+    expect(block).toBe(
+      "--- Subagent Todos ---\n" +
+        "Todos (3):\n" +
+        "[x] (t1) タスク1\n" +
+        "[~] (t2) タスク2\n" +
+        "[ ] (t3) タスク3",
+    );
+  });
+
+  it("buildTodosHeaderBlock: キーは resolveNestedTodoKey と同じ handle ?? id", async () => {
+    const manager = makeFakeManager();
+    const tool = subagent(manager, "old-id", "explore");
+    await exec(tool, { op: "set", todos: [{ content: "handle側のToDo" }] });
+
+    expect(buildTodosHeaderBlock({ id: "old-id", handle: "explore" })).toContain("handle側のToDo");
+    expect(buildTodosHeaderBlock({ id: "old-id" })).toBeUndefined();
   });
 });
 

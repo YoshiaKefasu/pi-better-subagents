@@ -465,6 +465,12 @@ Check status and retrieve results from a background agent.
 | `agent_id` | string | yes | Agent ID to check |
 | `wait` | boolean | no | Wait for completion |
 | `verbose` | boolean | no | Include full conversation log |
+| `limit` | integer | no | Maximum number of result lines, counted backwards from the latest line |
+| `offset` | integer | no | Skip this many latest lines before taking `limit` lines (1 = start at the very latest; default 1) |
+
+`limit`/`offset` window the result by lines: `offset: 1, limit: 100` returns the latest 100 lines, `offset: 101, limit: 100` the 100 before those, and a truncated window ends with a `[Showing lines X-Y of Z lines (offset: O, limit: L)]` note. Omitting both returns the full result unchanged.
+
+If the agent used `subagent_todo`, its todo list (`--- Subagent Todos ---`, completed and in-progress tasks) is included automatically right after the status header — for the nested `get_subagent_result` too.
 
 Cancelling a `wait: true` call (for example, with `Esc`) stops only the wait. The background agent keeps running, and its completion notification still arrives normally.
 
@@ -672,6 +678,8 @@ Scoped rather than all-or-nothing because the two kinds of content have differen
 Two rewrites are suppressed outright rather than left to the mode, because they change *data* rather than layout: ordered-list markers keep their source numbering (`3) 7) 9)` stays, instead of being renumbered `3. 4. 5.`) and backslash escapes are not normalised.
 
 Turn `all` on for tools that genuinely emit Markdown, and off again for a diff or a log. `m` in the viewer cycles the three and persists the choice, so the key and this setting are the same value — the footer shows which is in force as `m raw` / `m md` / `m md+`. Code fences are syntax-highlighted using pi's own Markdown theme — which is also why fenced code is the one part of a result *not* dimmed under `all`; result prose still is, so the transcript keeps its hierarchy. Applied live; also settable from `/agents → Settings → Viewer markdown`.
+
+**Viewer results** (`resultDisplay`, default `"full"`): how tool results appear in the [conversation viewer](#ui) and in `get_subagent_result`'s `verbose` transcript. `full` shows every result body (as above); `collapsed` hides result bodies and shows the tool *input* instead — a one-line summary on the call line (`[Tool: bash] command: npm test`), so a transcript of expensive tools stays readable without losing what was run. `subagent_todo` results stay expanded even when collapsed, so a parent can still read the child's progress. Press `r` in the viewer to toggle and persist; also settable from `/agents → Settings → Viewer results`.
 
 **Workflows** (`workflowsEnabled`, default `true`): the master switch for scripted workflows. Toggle it via `/agents → Settings → Workflows`, or set it in `subagents.json`. Off, the `SubagentWorkflow` tool is never registered — the model is not told the feature exists and cannot call it, so it costs no tool-spec context — the `/agents → Workflows` entry is hidden, and `--subagents-workflow-file` refuses with a pointer to the setting rather than doing nothing. Read at extension load, so it applies on the next pi session; runs already in flight are left alone.
 
@@ -1047,6 +1055,8 @@ src/
   memory.ts           # Persistent agent memory (resolve, read, build prompt blocks)
   skill-loader.ts     # Preload skills (Pi-standard + Agent Skills spec layouts)
   output-file.ts      # Streaming output file transcripts for agent sessions
+  result-range.ts     # offset/limit line windowing for get_subagent_result
+  tool-input.ts       # One-line tool-argument summaries for collapsed transcripts
   worktree.ts         # Git worktree isolation (create, cleanup, prune)
   prompts.ts          # Config-driven system prompt builder
   context.ts          # Parent conversation context for inherit_context

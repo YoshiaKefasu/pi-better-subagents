@@ -459,6 +459,45 @@ describe("ConversationViewer", () => {
       expect(out).not.toContain("truncated, 2k");
     });
 
+    // collapsed では result 本文が無くなるため、代わりにツール入力（呼び出し内容）を
+    // `[Tool: bash] command: ...` 形式で1行要約して何を実行したかを示す。
+    it("shows the tool input in collapsed mode instead of the hidden result body", () => {
+      const messages = [
+        { role: "assistant", content: [
+          { type: "toolCall", name: "bash", toolUseId: "t1", arguments: { command: "ls -la\n/tmp" } },
+          { type: "toolCall", name: "read", toolUseId: "t2", input: { path: "/src/index.ts" } },
+          { type: "toolCall", name: "grep", toolUseId: "t3", arguments: { pattern: "TODO" } },
+        ] },
+        { role: "toolResult", toolUseId: "t1", content: [{ type: "text", text: "huge output" }] },
+        { role: "toolResult", toolUseId: "t2", content: [{ type: "text", text: "file bytes" }] },
+        { role: "toolResult", toolUseId: "t3", content: [{ type: "text", text: "matches" }] },
+      ];
+      const out = strip(viewerFor(messages, undefined, undefined, 200, "collapsed").render(80).join("\n"));
+
+      expect(out).toContain("[Tool: bash] command: ls -la /tmp");
+      expect(out).toContain("[Tool: read] path: /src/index.ts");
+      expect(out).toContain("[Tool: grep] pattern: TODO");
+      expect(out).not.toContain("[Result]");
+      expect(out).not.toContain("huge output");
+      expect(out).not.toContain("file bytes");
+    });
+
+    // full では従来どおり result 本文を表示し、ツール行は名前のみ（入力要約は付けない）。
+    it("keeps bare tool names and full result bodies in full mode", () => {
+      const messages = [
+        { role: "assistant", content: [
+          { type: "toolCall", name: "bash", toolUseId: "t1", arguments: { command: "ls -la" } },
+        ] },
+        { role: "toolResult", toolUseId: "t1", content: [{ type: "text", text: "visible output" }] },
+      ];
+      const out = strip(viewerFor(messages, undefined, undefined, 200, "full").render(80).join("\n"));
+
+      expect(out).toContain("[Tool: bash]");
+      expect(out).not.toContain("command: ls -la");
+      expect(out).toContain("[Result]");
+      expect(out).toContain("visible output");
+    });
+
     // subagent_todo 専用の collapsed 例外: 子の進捗だけ展開し、他ツールは折りたたみのまま。
     it("expands only subagent_todo results in collapsed mode", () => {
       const todoText = "Todos (2):\n[~] (1) implement feature\n[x] (2) write tests";

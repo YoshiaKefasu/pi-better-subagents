@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getAvailableTypes, registerAgents, setFallbackSubagent } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
 import { setScopeModelsEnabled } from "../src/model-scope.js";
+import { createNestedTodoTool, dropNestedTodos } from "../src/nested-todos.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager, setMaxSubagentDepth } from "../src/nested-tools.js";
 import { encodeCwd } from "../src/output-file.js";
 
@@ -294,6 +295,78 @@ describe("child-safe nested Agent tools", () => {
       prompt: "Continue",
     })).isError).toBe(true);
     expect(manager.resume).not.toHaveBeenCalled();
+  });
+
+  it("get_subagent_result に subagent_todo の ToDo 一覧をステータス直後に自動表示する", async () => {
+    const [, getResult] = tools();
+    records.set("child-todo", {
+      id: "child-todo",
+      status: "completed",
+      result: "BODY-RESULT",
+      parentAgentId: "parent-1",
+    });
+    // 子自身の subagent_todo ツールでレコードキーにセット（handle ?? id）。
+    const todoTool = createNestedTodoTool({
+      manager: { getRecord: (id: string) => records.get(id) } as never,
+      parentAgentId: "child-todo",
+    });
+    await todoTool.execute("t-set", {
+      op: "set",
+      todos: [
+        { content: "タスク1", status: "completed" },
+        { content: "タスク2", status: "in_progress" },
+      ],
+    } as never, undefined, undefined, {} as never);
+
+    try {
+      const out = (await execute(getResult, { agent_id: "child-todo" })).content[0].text as string;
+      expect(out).toContain("--- Subagent Todos ---\nTodos (2):\n[x] (t1) タスク1\n[~] (t2) タスク2");
+      // 本文 result の前（nested の completed はヘッダ無し＝ToDo が先頭、本文が後）。
+      expect(out.indexOf("Todos (2):")).toBeLessThan(out.indexOf("BODY-RESULT"));
+    } finally {
+      dropNestedTodos("child-todo");
+    }
+  });
+
+  it("ToDo 未使用の子では従来どおりの出力のまま", async () => {
+    const [, getResult] = tools();
+    records.set("child-plain", {
+      id: "child-plain",
+      status: "completed",
+      result: "PLAIN-BODY",
+      parentAgentId: "parent-1",
+    });
+
+    const out = (await execute(getResult, { agent_id: "child-plain" })).content[0].text as string;
+    expect(out).not.toContain("Subagent Todos");
+    expect(out).toContain("PLAIN-BODY");
+  });
+
+  it("limit / offset で結果を最新行基準に窓分けし、切り詰め時に注記を付ける", async () => {
+    const [, getResult] = tools();
+    const body = Array.from({ length: 10 }, (_, i) => `line-${i + 1}`).join("\n");
+    records.set("child-range", {
+      id: "child-range",
+      status: "completed",
+      result: body,
+      parentAgentId: "parent-1",
+    });
+
+    // offset:1, limit:3 → 最新3行。
+    const tail = (await execute(getResult, { agent_id: "child-range", limit: 3 })).content[0].text as string;
+    expect(tail).toContain("line-8\nline-9\nline-10");
+    expect(tail).toContain("[Showing lines 8-10 of 10 lines (offset: 1, limit: 3)]");
+
+    // offset:4, limit:2 → 最新3行をスキップしてその手前2行。
+    const mid = (await execute(getResult, { agent_id: "child-range", offset: 4, limit: 2 })).content[0].text as string;
+    expect(mid).toContain("line-6\nline-7");
+    expect(mid).not.toContain("line-8");
+    expect(mid).toContain("[Showing lines 6-7 of 10 lines (offset: 4, limit: 2)]");
+
+    // 未指定なら全文そのまま（後方互換）。
+    const full = (await execute(getResult, { agent_id: "child-range" })).content[0].text as string;
+    expect(full).toContain(body);
+    expect(full).not.toContain("[Showing");
   });
 
   it("reports a background child that fails to start as a tool error", async () => {

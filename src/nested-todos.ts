@@ -79,6 +79,16 @@ export function getUnfinishedTodos(key: string): SubagentTodo[] {
   return peekNestedTodos(key).filter(item => item.status !== "completed");
 }
 
+/**
+ * get_subagent_result / nested result に載せる ToDo ブロック。
+ * 未使用（0件）なら undefined — 従来どおりの出力を維持するため。
+ */
+export function buildTodosHeaderBlock(record: NestedTodoRecord): string | undefined {
+  const todos = peekNestedTodos(resolveNestedTodoKey(record));
+  if (todos.length === 0) return undefined;
+  return `--- Subagent Todos ---\n${renderTodos(todos)}`;
+}
+
 /** 未完了 ToDo がある子エージェントへ送るリマインド文を組み立てる。runner とテストの共通仕様。 */
 export function buildTodoNudgePrompt(unfinished: SubagentTodo[]): string {
   const list = unfinished.map(item => `- [${item.id}] (${item.status}) ${item.content}`).join("\n");

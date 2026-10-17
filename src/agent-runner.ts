@@ -27,13 +27,14 @@ import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { classifyRetryFailure, isAuthUnavailable, isUpstreamUnreachableError, isUsageLimitError, parseModelChain, parseRetryDelaySeconds } from "./model-fallback-chain.js";
 import { describeModel, resolveModel } from "./model-resolver.js";
-import { buildTodoNudgePrompt, createNestedTodoTool, getUnfinishedTodos, resolveNestedTodoKey } from "./nested-todos.js";
+import { buildTodoNudgePrompt, createNestedTodoTool, getUnfinishedTodos, NESTED_TODO_TOOL_NAME, resolveNestedTodoKey } from "./nested-todos.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildProjectMemoryBlock } from "./project-memory.js";
 import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
-import type { SubagentType, ThinkingLevel } from "./types.js";
+import { describeToolInput } from "./tool-input.js";
+import type { ResultDisplayMode, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -1580,8 +1581,16 @@ export async function steerAgent(
 
 /**
  * Get the subagent's conversation messages as formatted text.
+ *
+ * `resultDisplay` mirrors the viewer's "Viewer results" setting: under
+ * `collapsed`, tool result bodies are dropped and each tool call's input is
+ * summarized in the `[Tool Calls]` line instead (the `subagent_todo` result
+ * stays — the viewer's exception, so a parent can still read the child's
+ * progress). `full` (default) keeps the old shape: tool inputs as bare names,
+ * tool results truncated at 200 chars.
  */
-export function getAgentConversation(session: AgentSession): string {
+export function getAgentConversation(session: AgentSession, resultDisplay: ResultDisplayMode = "full"): string {
+  const collapsed = resultDisplay === "collapsed";
   const parts: string[] = [];
 
   for (const msg of session.messages) {
@@ -1595,11 +1604,20 @@ export function getAgentConversation(session: AgentSession): string {
       const toolCalls: string[] = [];
       for (const c of msg.content) {
         if (c.type === "text" && c.text) textParts.push(c.text);
-        else if (c.type === "toolCall") toolCalls.push(`  Tool: ${(c as any).name ?? (c as any).toolName ?? "unknown"}`);
+        else if (c.type === "toolCall") {
+          const name = (c as any).name ?? (c as any).toolName ?? "unknown";
+          // collapsed: the result body is hidden below, so the input is what
+          // says what the call actually did.
+          const input = collapsed ? describeToolInput((c as any).arguments ?? (c as any).input) : undefined;
+          toolCalls.push(input ? `  Tool: ${name} — ${input}` : `  Tool: ${name}`);
+        }
       }
       if (textParts.length > 0) parts.push(`[Assistant]: ${textParts.join("\n")}`);
       if (toolCalls.length > 0) parts.push(`[Tool Calls]:\n${toolCalls.join("\n")}`);
     } else if (msg.role === "toolResult") {
+      // collapsed hides result bodies; subagent_todo is the deliberate
+      // exception (same as the viewer) so child progress stays readable.
+      if (collapsed && msg.toolName !== NESTED_TODO_TOOL_NAME) continue;
       const text = extractText(msg.content);
       const truncated = text.length > 200 ? text.slice(0, 200) + "..." : text;
       parts.push(`[Tool Result (${msg.toolName})]: ${truncated}`);
