@@ -394,6 +394,15 @@ const OWN_RETRY_BASE_MS = 30_000;
 const OWN_RETRY_BACKOFF_CAP_MS = 60_000;
 const OWN_RETRY_MAX = 3;
 
+/**
+ * FreeTierError（OpenCode 無料枠の IP 制限）の同一モデル再送。裏で VPN が
+ * 回転しているだけで（接続完了まで約2〜3秒）、短く待って再送すれば同一モデルで
+ * 復旧するため、フォールバック（次モデルへ）より先にここを消費する。
+ * 最大3回 — 超えたら（= VPN 回転が完了しない場合）初めて pendingFallbacks へ。
+ */
+const FREE_TIER_RETRY_MAX = 3;
+const FREE_TIER_RETRY_WAIT_MS = 5_000;
+
 /** 中断対応の待機。abort 済みなら即時復帰する。 */
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
@@ -1312,6 +1321,9 @@ export async function runAgent(
   // サーバー要求 retry-delay（30分以内）の自前リトライ回数（上限超過でフォールバックへ）。
   // モデル切替成功時にリセットする。
   let ownRetryCount = 0;
+  // FreeTierError（無料枠IP制限）の同一モデル VPN 回転待ちリトライ回数。
+  // モデル切替成功時にリセットする（ownRetryCount と同様、モデルごとに3回）。
+  let freeTierRetryCount = 0;
   // 未完了 ToDo リマインドの送出回数（MAX_TODO_NUDGES で上限）。
   let todoNudgeCount = 0;
   // nested セッションの ToDo/ask_user 保持キー（handle ?? id）。ask_user の
@@ -1335,13 +1347,16 @@ export async function runAgent(
         // そのまま上へ（manager の .catch が stream リトライ可否を判定する）。
         // 即 rethrow の意味は変えない — retry-delay 付きだけ failure として
         // ループ下の秒数分岐へ回す。
-        // 使用制限（429 系）と上流到達不能（502 系）は throw せず failure として
-        // 下のフォールバック分岐へ回す。どちらも同じモデルで粘っても回復見込みが
-        // 薄く、次のモデルへ降りる対象（エージェントを放棄しない）。
+        // 使用制限（429 系）・上流到達不能（502 系）・無料枠IP制限（FreeTierError）は
+        // throw せず failure として下のフォールバック分岐へ回す。429/502 は同じモデルで
+        // 粘っても回復見込みが薄いが、FreeTierError は VPN 回転待ちの同一モデル再送
+        // （下の FREE_TIER 分岐）を先に消費してからフォールバックへ降りるため、
+        // ここでの throw はフォールバック連鎖をすり抜けることになる。
         const message = err instanceof Error ? err.message : String(err);
         if (parseRetryDelaySeconds(message) === undefined
           && !isUsageLimitError(message)
-          && !isUpstreamUnreachableError(message)) throw err;
+          && !isUpstreamUnreachableError(message)
+          && !isFreeTierError(message)) throw err;
         failure = message;
         lastThrown = err;
       }
@@ -1417,6 +1432,19 @@ export async function runAgent(
         promptToSend = `（サーバーから ${requestedDelayS}s のリトライ待機が要求されましたが、短時間のためフォーク側の設定で待機して同一モデルで再送します。エラー: ${failure}）\n続きを進めてください。`;
         continue;
       }
+      // FreeTierError（無料枠IP制限）: 裏で VPN が回転中なので、待機して同一モデルで
+      // 再送すれば即復旧する。フォールバック（次モデルへ）より先に、最大3回まで
+      // 同一モデルで粘ってから初めて pendingFallbacks へ降りる。
+      // 429/502 系と文言が重複する場合は従来の優先順位（usage-limit / upstream）を優先する。
+      if (requestedDelayS === undefined && isFreeTierError(failure)
+        && !isUsageLimitError(failure) && !isUpstreamUnreachableError(failure)
+        && freeTierRetryCount < FREE_TIER_RETRY_MAX) {
+        freeTierRetryCount++;
+        await sleepAbortable(FREE_TIER_RETRY_WAIT_MS, options.signal);
+        if (aborted || options.signal?.aborted) break;
+        promptToSend = `（${failureCauseLabel}のため中断しました。VPN 切り替えの完了を ${FREE_TIER_RETRY_WAIT_MS / 1000} 秒待って同一モデルで再送します（${freeTierRetryCount}/${FREE_TIER_RETRY_MAX}）。エラー: ${failure}）\n続きを進めてください。`;
+        continue;
+      }
       // 使用制限扱い：fallback 判定、または短 delay の自前リトライ使い切り。
       const ownExhausted = retryClass === "own-retry" && ownRetryCount >= OWN_RETRY_MAX;
       const usageLike = retryClass === "fallback" || ownExhausted;
@@ -1467,6 +1495,7 @@ export async function runAgent(
         modelSwitchNotes.push(`モデルを ${fromId} → ${toId} に切り替えて継続しました（${failureCauseLabel}のため）。`);
         sameModelContinued = false;
         ownRetryCount = 0;
+        freeTierRetryCount = 0;
         // 同一プロンプトで継続する（履歴はセッションに残っている）。
         promptToSend = effectivePrompt;
         failure = undefined;

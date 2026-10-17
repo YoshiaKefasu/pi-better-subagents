@@ -2807,3 +2807,66 @@ describe("resolveDefaultModel", () => {
     expect(resolveDefaultModel(undefined, registry([haiku]), undefined)).toBeUndefined();
   });
 });
+
+describe("agent-runner FreeTierError — VPN回転待ちの同一モデル再送（レビュー指摘1/2）", () => {
+  const FREE_TIER_ERROR = "403 FreeTierError: OpenCode's free tier can only be used from within OpenCode";
+
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** prompt が最初 `failures` 回まで FreeTierError を投げ、以降は成功する session。 */
+  function freeTierSession(failures: number) {
+    const { session } = createSession("RECOVERED");
+    let calls = 0;
+    session.prompt = vi.fn(async () => {
+      calls++;
+      if (calls <= failures) throw new Error(FREE_TIER_ERROR);
+      session.messages.push({
+        role: "assistant",
+        content: [{ type: "text", text: "RECOVERED" }],
+      });
+    });
+    return session;
+  }
+
+  /** FREE_TIER_RETRY_WAIT_MS(5秒) 分の sleep を進め、runAgent を完走させる。 */
+  async function drain(run: Promise<unknown>, slots = 16) {
+    for (let i = 0; i < slots; i++) await vi.advanceTimersByTimeAsync(5_000);
+    return run;
+  }
+
+  it("thrown FreeTierError は握りつぶさず、同一モデルで3回（計4プロンプト）待機リトライしてから終了する", async () => {
+    const session = freeTierSession(Number.POSITIVE_INFINITY);
+    createAgentSession.mockResolvedValue({ session });
+
+    const run = runAgent(ctx, "Explore", "go", { pi });
+    // drain 中の reject を unhandled 扱いにしないためハンドラを先行添付する。
+    void run.catch(() => {});
+    await expect(drain(run)).rejects.toThrow(/FreeTierError/);
+    // 初回1 + 同一モデル再送3回（4回目を使い切ってから失敗 = フォールバックも無ければ終了）。
+    expect(session.prompt).toHaveBeenCalledTimes(4);
+  });
+
+  it("3回使い切った後はフォールバック（次モデル）へ降り、切替後は同じ予算で再試行する", async () => {
+    const fallbackModel = { provider: "fb", id: "fb-model" };
+    const registry = {
+      find: vi.fn(() => fallbackModel),
+      getAvailable: vi.fn(() => [{ provider: "fb", id: "fb-model" }]),
+    } as any;
+    const session = freeTierSession(Number.POSITIVE_INFINITY);
+    const setModel = vi.fn(async () => {});
+    Object.assign(session, { setModel });
+    createAgentSession.mockResolvedValue({ session });
+
+    const run = runAgent({ ...ctx, modelRegistry: registry }, "Explore", "go", {
+      pi,
+      modelFallbacks: ["fb/fb-model"],
+    });
+    void run.catch(() => {});
+    await expect(drain(run, 32)).rejects.toThrow(/FreeTierError/);
+    // 使い切り後にだけ降りる（即時降りならここでは0回になる）。
+    expect(setModel).toHaveBeenCalledTimes(1);
+    // 切替前 1+3 = 4 プロンプト、切替後も同じ予算で 1+3 = 4 プロンプト。
+    expect(session.prompt).toHaveBeenCalledTimes(8);
+  });
+});
