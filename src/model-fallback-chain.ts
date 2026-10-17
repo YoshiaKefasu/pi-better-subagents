@@ -235,12 +235,51 @@ export function isUpstreamUnreachableError(error: unknown): boolean {
   return UPSTREAM_UNREACHABLE_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
+/**
+ * OpenCode 無料枠の IP 制限（403 FreeTierError）。使用制限（quota/429）とも
+ * 上流到達不能（502 系）とも別物だが、classifyRetryFailure 上の扱いは同じ
+ * 「次のモデルへ降りる」fallback にする（エージェントを放棄しない）。
+ *
+ * 実測文言: `403 FreeTierError: OpenCode's free tier can only be used from
+ * within OpenCode`。zen-strip-proxy は裏で VPN を回転するため、同一モデルでの
+ * 再送は agent-manager の transient リトライ（TRANSIENT_RETRYABLE_ERRORS の
+ * "freetiererror" 等）が回転完了を待って担い、使い切ったら本判定で次モデルへ降りる。
+ *
+ * 重要: このパターンを isUpstreamUnreachableError の UPSTREAM_UNREACHABLE_PATTERNS に
+ * 混ぜないこと — agent-manager の classifyRetryFailureFamily は upstream を
+ * transient より先に評価するため、そうすると FreeTierError が transient リトライに
+ * 入らず即フォールバックへ落ち、VPN 回転待ちの再送が成立しなくなる。
+ * 照合は小文字化後の部分一致のため小文字で書く。
+ */
+const FREE_TIER_PATTERNS: RegExp[] = [
+  /freetiererror/,
+  // 仕様指定の完全文言（下の "free tier" に包含されるが明示指定のため残す）。
+  /free tier can only be used from within opencode/,
+  /free tier/,
+];
+
+/** OpenCode 無料枠の IP 制限（403 FreeTierError）と断定できる場合のみ true。 */
+export function isFreeTierError(error: unknown): boolean {
+  let raw: string;
+  if (typeof error === "string") {
+    raw = error;
+  } else if (error instanceof Error) {
+    raw = error.message;
+  } else if (typeof error === "object" && error !== null && typeof (error as Record<string, unknown>).message === "string") {
+    raw = (error as Record<string, unknown>).message as string;
+  } else {
+    return false;
+  }
+  if (!raw) return false;
+  return FREE_TIER_PATTERNS.some(pattern => pattern.test(raw.toLowerCase()));
+}
+
 /** agent-runner の失敗分岐（テストと同一実体）。delay 付きは秒数で分岐、無ければ使用制限判定。 */
 export type RetryFailureClass = "own-retry" | "fallback" | "as-is";
 
 export function classifyRetryFailure(failure: string): RetryFailureClass {
   const delay = parseRetryDelaySeconds(failure);
   if (delay !== undefined) return delay <= RETRY_DELAY_FALLBACK_THRESHOLD_S ? "own-retry" : "fallback";
-  // 使用制限と上流到達不能は同じ「次のモデルへ降りる」扱い（エージェントを放棄しない）。
-  return isUsageLimitError(failure) || isUpstreamUnreachableError(failure) ? "fallback" : "as-is";
+  // 使用制限・上流到達不能・無料枠IP制限（FreeTierError）は同じ「次のモデルへ降りる」扱い。
+  return isUsageLimitError(failure) || isUpstreamUnreachableError(failure) || isFreeTierError(failure) ? "fallback" : "as-is";
 }

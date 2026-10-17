@@ -417,6 +417,14 @@ const TRANSIENT_RETRYABLE_ERRORS = [
   // 一時的な TLS 再交渉失敗の可能性があるため残す。証明書自体の確定失敗は
   // NON_TRANSIENT_CERT_ERRORS で先に弾く。
   "handshake failure",
+  // OpenCode 無料枠の IP 制限（403 FreeTierError）。zen-strip-proxy が裏で
+  // VPN を回転（接続完了まで約2〜3秒）するのを transient リトライで待って
+  // 再送するため、ここでは transient として扱う（fallback 判定は
+  // model-fallback-chain.ts の isFreeTierError 側が担う）。
+  // 3文言は仕様指定。"free tier" は前2つを包含するが明示指定のため残す。
+  "freetiererror",
+  "free tier can only be used from within opencode",
+  "free tier",
 ] as const;
 
 /**

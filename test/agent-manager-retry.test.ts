@@ -680,4 +680,18 @@ describe("classifyRetryFailureFamily", () => {
     wrapped.cause = new Error("fetch failed");
     expect(classifyRetryFailureFamily(wrapped)).toBe("transient");
   });
+
+  it("classifies OpenCode 403 FreeTierError as transient (VPN回転待ちリトライ対象)", () => {
+    // zen-strip-proxy は裏で VPN を回転（約2〜3秒）するため、即死させず
+    // transient（transientMaxAttempts / transientBaseDelayMs）で再送する。
+    expect(classifyRetryFailureFamily("403 FreeTierError: OpenCode's free tier can only be used from within OpenCode"))
+      .toBe("transient");
+    expect(classifyRetryFailureFamily(new Error("FreeTierError: free tier can only be used from within OpenCode")))
+      .toBe("transient");
+    // cause チェーン経由でも transient。upstream に落ちると即フォールバックで
+    // 本機能（VPN回転待ちの再送）が成立しないため、そこも検証する。
+    const wrapped = new Error("403") as Error & { cause?: unknown };
+    wrapped.cause = new Error("freetiererror");
+    expect(classifyRetryFailureFamily(wrapped)).toBe("transient");
+  });
 });

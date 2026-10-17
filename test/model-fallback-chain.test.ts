@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyRetryFailure, isUpstreamUnreachableError, isUsageLimitError, parseModelChain, parseRetryDelaySeconds, RETRY_DELAY_FALLBACK_THRESHOLD_S } from "../src/model-fallback-chain.js";
+import { classifyRetryFailure, isFreeTierError, isUpstreamUnreachableError, isUsageLimitError, parseModelChain, parseRetryDelaySeconds, RETRY_DELAY_FALLBACK_THRESHOLD_S } from "../src/model-fallback-chain.js";
 
 describe("parseModelChain", () => {
   it("splits on commas and trims entries", () => {
@@ -228,6 +228,32 @@ describe("ストリーム瞬断 → フォールバック（新規）", () => {
   });
 
   it("無関係な通常のエラーは従来どおり as-is", () => {
+    expect(classifyRetryFailure("Connection error.")).toBe("as-is");
+  });
+});
+
+describe("403 FreeTierError（無料枠IP制限）→ フォールバック（新規）", () => {
+  // 実測文言: OpenCode 無料枠が IP 制限を返す形。
+  const FREE_TIER_403 = `403: {"type":"FreeTierError","message":"OpenCode's free tier can only be used from within OpenCode"}`;
+  const FREE_TIER_SHORT = "403 FreeTierError";
+
+  it("as-is で即死せず fallback（次モデルへ降りる）", () => {
+    expect(classifyRetryFailure(FREE_TIER_403)).toBe("fallback");
+    expect(classifyRetryFailure(FREE_TIER_SHORT)).toBe("fallback");
+  });
+
+  it("使用制限・上流到達不能とは別述語（isFreeTierError が単独で拾う）", () => {
+    expect(isFreeTierError(FREE_TIER_403)).toBe(true);
+    expect(isFreeTierError(new Error("FreeTierError: free tier can only be used from within OpenCode"))).toBe(true);
+    // isUpstreamUnreachableError に混ぜないこと（混入させると agent-manager の
+    // classifyRetryFailureFamily が upstream を先に評価し transient リトライが消える）。
+    expect(isUsageLimitError(FREE_TIER_403)).toBe(false);
+    expect(isUpstreamUnreachableError(FREE_TIER_403)).toBe(false);
+  });
+
+  it("無関係な通常のエラーでは false / as-is 維持", () => {
+    expect(isFreeTierError("Connection error.")).toBe(false);
+    expect(isFreeTierError(null)).toBe(false);
     expect(classifyRetryFailure("Connection error.")).toBe("as-is");
   });
 });

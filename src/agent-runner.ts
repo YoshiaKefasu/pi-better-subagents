@@ -25,7 +25,7 @@ import { buildParentContext, extractText } from "./context.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
-import { classifyRetryFailure, isAuthUnavailable, isUpstreamUnreachableError, isUsageLimitError, parseModelChain, parseRetryDelaySeconds } from "./model-fallback-chain.js";
+import { classifyRetryFailure, isAuthUnavailable, isFreeTierError, isUpstreamUnreachableError, isUsageLimitError, parseModelChain, parseRetryDelaySeconds } from "./model-fallback-chain.js";
 import { describeModel, resolveModel } from "./model-resolver.js";
 import { buildTodoNudgePrompt, createNestedTodoTool, getUnfinishedTodos, NESTED_TODO_TOOL_NAME, resolveNestedTodoKey } from "./nested-todos.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
@@ -1404,8 +1404,10 @@ export async function runAgent(
       // retry-delay 分岐は classifyRetryFailure（model-fallback-chain とテストで共有）に一任。
       // 30分以内は専用定数で待って同一モデル再送（フォールバック非消費）、使い切り・30分超はフォールバックへ。
       const retryClass = classifyRetryFailure(failure);
-      // 透過性メモと再送プロンプトの原因表示。502 系を「使用制限」と呼ぶのは誤るため分ける。
-      const failureCauseLabel = isUpstreamUnreachableError(failure) ? "上流到達不能エラー" : "使用制限エラー";
+      // 透過性メモと再送プロンプトの原因表示。502 系・無料枠IP制限を「使用制限」と呼ぶのは誤るため分ける。
+      const failureCauseLabel = isFreeTierError(failure)
+        ? "無料枠IP制限エラー"
+        : isUpstreamUnreachableError(failure) ? "上流到達不能エラー" : "使用制限エラー";
       const requestedDelayS = parseRetryDelaySeconds(failure);
       if (retryClass === "own-retry" && ownRetryCount < OWN_RETRY_MAX) {
         ownRetryCount++;
