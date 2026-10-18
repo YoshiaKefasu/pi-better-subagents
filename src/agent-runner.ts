@@ -680,10 +680,6 @@ function finalTurnError(session: AgentSession, startIndex = 0): string | undefin
 }
 
 /**
- * Wire an AbortSignal to abort a session.
- * Returns a cleanup function to remove the listener.
- */
-/**
  * Track an agent's CURRENT turn as {@link LiveProgress} — the content pi has
  * streamed but not yet committed to `session.messages` (which happens only at
  * `message_end`, then finalized at `turn_end`; verified against pi-agent-core's
@@ -753,6 +749,10 @@ export function createLiveProgressTracker(emit: (live: LiveProgress) => void) {
   };
 }
 
+/**
+ * Wire an AbortSignal to abort a session.
+ * Returns a cleanup function to remove the listener.
+ */
 function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => void {
   if (!signal) return () => {};
   const onAbort = () => session.abort();
