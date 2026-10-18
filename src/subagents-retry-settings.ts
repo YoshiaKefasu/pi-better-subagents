@@ -37,9 +37,9 @@ export interface SubagentsRetrySettings {
 export const DEFAULT_SUBAGENTS_RETRY_SETTINGS: SubagentsRetrySettings = {
   enabled: true,
   maxAttempts: 5,
-  baseDelayMs: 1200,
+  baseDelayMs: 0,
   transientMaxAttempts: 8,
-  transientBaseDelayMs: 5000,
+  transientBaseDelayMs: 0,
   transientBackoffCapMs: 60_000,
   maxElapsedMs: 180_000,
 };

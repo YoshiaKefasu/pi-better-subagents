@@ -595,8 +595,10 @@ function shouldRetry(
 /**
  * transient 再送の指数バックオフ: `transientBaseDelayMs * 2^(attempt-2)` を
  * `transientBackoffCapMs` で頭打ちする。attempt=2（初回再送）は base のまま。
+ * base が 0 の場合は待機なしで即 0 を返す（全エラー即時再送の統一設定）。
  */
 function transientRetryDelayMs(settings: SubagentsRetrySettings, attempt: number): number {
+  if (settings.transientBaseDelayMs <= 0) return 0;
   const delay = settings.transientBaseDelayMs * 2 ** Math.max(0, attempt - 2);
   const safeDelay = Number.isSafeInteger(delay) ? delay : Number.MAX_SAFE_INTEGER;
   return Math.min(safeDelay, settings.transientBackoffCapMs);

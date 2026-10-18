@@ -387,11 +387,11 @@ export const MAX_TODO_NUDGES = 5;
 
 /**
  * サーバー要求 retry-delay（30分以内）時の自前待機。サーバーの指示時間は使わず
- * 専用定数で指数バックオフする（30s→60s→60s）。stream用 subagents-retry の
- * baseDelayMs（1.2s系）とは独立。最大3回 — 超えたらフォールバックへ。
+ * 専用定数で即時再送する（OWN_RETRY_BASE_MS = 0：待機なし即時再送）。stream用
+ * subagents-retry の baseDelayMs とは独立。最大3回 — 超えたらフォールバックへ。
  */
-const OWN_RETRY_BASE_MS = 30_000;
-const OWN_RETRY_BACKOFF_CAP_MS = 60_000;
+const OWN_RETRY_BASE_MS = 0;
+const OWN_RETRY_BACKOFF_CAP_MS = 0;
 const OWN_RETRY_MAX = 3;
 
 /**

@@ -729,7 +729,7 @@ Configured in **pi's settings** (`~/.pi/agent/settings.json` and `.pi/settings.j
   "subagents-retry": {
     "enabled": true,
     "maxAttempts": 5,
-    "baseDelayMs": 1200
+    "baseDelayMs": 0
   }
 }
 ```
@@ -738,9 +738,9 @@ Configured in **pi's settings** (`~/.pi/agent/settings.json` and `.pi/settings.j
 |---------|---------|---------|
 | `subagents-retry.enabled` | `true` | Master switch. `false` disables **both** stream and transient retries. |
 | `subagents-retry.maxAttempts` | `5` | Total attempts including the initial run (1–100) — applies to **stream** failures. |
-| `subagents-retry.baseDelayMs` | `1200` | Fixed delay before each stream resume attempt in ms (0–300000). Constant pause, no backoff. |
+| `subagents-retry.baseDelayMs` | `0` | Fixed delay before each stream resume attempt in ms (0–300000). Constant pause, no backoff. `0` = immediate retry with no wait. |
 | `subagents-retry.transientMaxAttempts` | `8` | Attempt budget for **transient** failures (1–100): connect refused/timeout, DNS, abort. |
-| `subagents-retry.transientBaseDelayMs` | `5000` | Base delay for transient retries in ms (0–300000). Backs off exponentially (`base × 2^(n-1)`). |
+| `subagents-retry.transientBaseDelayMs` | `0` | Base delay for transient retries in ms (0–300000). Backs off exponentially (`base × 2^(n-1)`). `0` = immediate retry with no wait. |
 | `subagents-retry.transientBackoffCapMs` | `60000` | Ceiling for the transient backoff in ms (0–600000). |
 | `subagents-retry.maxElapsedMs` | `180000` | Hard time budget for the whole retry loop in ms (0–3600000). `0` disables the check. |
 
