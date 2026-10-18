@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const {
@@ -1030,7 +1030,7 @@ describe("agent-runner session persistence", () => {
 
     expect(sessionManagerCreate).toHaveBeenCalledWith(
       "/repo",
-      "/repo/.seams/pi-sessions/seam-plan-reviewer",
+      resolve("/repo", ".seams/pi-sessions/seam-plan-reviewer"),
       { parentSession: "/sessions/parent.jsonl" },
     );
   });
@@ -1870,7 +1870,7 @@ describe("parseExtensionsSpec", () => {
   });
   it("resolves a relative path against cwd and adds its canonical name", () => {
     const spec = parseExtensionsSpec(["./rel/foo.ts"], "/work");
-    expect(spec.paths).toEqual(["/work/rel/foo.ts"]);
+    expect(spec.paths).toEqual([resolve("/work", "rel/foo.ts")]);
     expect(spec.names).toEqual(new Set(["foo"]));
   });
   it("keeps an absolute path as-is", () => {
@@ -2808,7 +2808,7 @@ describe("resolveDefaultModel", () => {
   });
 });
 
-describe("agent-runner FreeTierError — VPN回転待ちの同一モデル再送（レビュー指摘1/2）", () => {
+describe("agent-runner FreeTierError — 待機なしの同一モデル即時再送（レビュー指摘1/2）", () => {
   const FREE_TIER_ERROR = "403 FreeTierError: OpenCode's free tier can only be used from within OpenCode";
 
   beforeEach(() => vi.useFakeTimers());
@@ -2829,13 +2829,13 @@ describe("agent-runner FreeTierError — VPN回転待ちの同一モデル再送
     return session;
   }
 
-  /** FREE_TIER_RETRY_WAIT_MS(5秒) 分の sleep を進め、runAgent を完走させる。 */
+  /** FREE_TIER_RETRY_WAIT_MS=0（待機なし）のため sleep は存在しない。runAgent の promise 連鎖を完走させるためのタイマー巡回。 */
   async function drain(run: Promise<unknown>, slots = 16) {
-    for (let i = 0; i < slots; i++) await vi.advanceTimersByTimeAsync(5_000);
+    for (let i = 0; i < slots; i++) await vi.advanceTimersByTimeAsync(0);
     return run;
   }
 
-  it("thrown FreeTierError は握りつぶさず、同一モデルで3回（計4プロンプト）待機リトライしてから終了する", async () => {
+  it("thrown FreeTierError は握りつぶさず、同一モデルで3回（計4プロンプト）即時再送してから終了する", async () => {
     const session = freeTierSession(Number.POSITIVE_INFINITY);
     createAgentSession.mockResolvedValue({ session });
 

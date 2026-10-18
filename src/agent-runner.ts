@@ -395,13 +395,14 @@ const OWN_RETRY_BACKOFF_CAP_MS = 60_000;
 const OWN_RETRY_MAX = 3;
 
 /**
- * FreeTierError（OpenCode 無料枠の IP 制限）の同一モデル再送。裏で VPN が
- * 回転しているだけで（接続完了まで約2〜3秒）、短く待って再送すれば同一モデルで
- * 復旧するため、フォールバック（次モデルへ）より先にここを消費する。
- * 最大3回 — 超えたら（= VPN 回転が完了しない場合）初めて pendingFallbacks へ。
+ * FreeTierError（OpenCode 無料枠の IP 制限）の同一モデル再送。プロキシ側は
+ * 切り替え中（connecting）でもリクエストをブロックせず素通しできるため、
+ * エージェント側で待機せず直ちに同一モデルで再送する（WAIT_MS = 0）。
+ * フォールバック（次モデルへ）より先にここを消費する。
+ * 最大3回 — 超えたら初めて pendingFallbacks へ。
  */
 const FREE_TIER_RETRY_MAX = 3;
-const FREE_TIER_RETRY_WAIT_MS = 5_000;
+const FREE_TIER_RETRY_WAIT_MS = 0;
 
 /** 中断対応の待機。abort 済みなら即時復帰する。 */
 function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
@@ -1514,8 +1515,8 @@ export async function runAgent(
         promptToSend = `（サーバーから ${requestedDelayS}s のリトライ待機が要求されましたが、短時間のためフォーク側の設定で待機して同一モデルで再送します。エラー: ${failure}）\n続きを進めてください。`;
         continue;
       }
-      // FreeTierError（無料枠IP制限）: 裏で VPN が回転中なので、待機して同一モデルで
-      // 再送すれば即復旧する。フォールバック（次モデルへ）より先に、最大3回まで
+      // FreeTierError（無料枠IP制限）: プロキシは切替中でも素通しできるため、
+      // 待機なしで即時再送する。フォールバック（次モデルへ）より先に、最大3回まで
       // 同一モデルで粘ってから初めて pendingFallbacks へ降りる。
       // 429/502 系と文言が重複する場合は従来の優先順位（usage-limit / upstream）を優先する。
       if (requestedDelayS === undefined && isFreeTierError(failure)
@@ -1524,7 +1525,7 @@ export async function runAgent(
         freeTierRetryCount++;
         await sleepAbortable(FREE_TIER_RETRY_WAIT_MS, options.signal);
         if (aborted || options.signal?.aborted) break;
-        promptToSend = `（${failureCauseLabel}のため中断しました。VPN 切り替えの完了を ${FREE_TIER_RETRY_WAIT_MS / 1000} 秒待って同一モデルで再送します（${freeTierRetryCount}/${FREE_TIER_RETRY_MAX}）。エラー: ${failure}）\n続きを進めてください。`;
+        promptToSend = `（${failureCauseLabel}のため中断しました。直ちに同一モデルで再送します（${freeTierRetryCount}/${FREE_TIER_RETRY_MAX}）。エラー: ${failure}）\n続きを進めてください。`;
         continue;
       }
       // 使用制限扱い：fallback 判定、または短 delay の自前リトライ使い切り。
