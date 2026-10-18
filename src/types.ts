@@ -143,6 +143,32 @@ export type MentionResolution =
   | { kind: "live"; record: AgentRecord }
   | { kind: "type"; type: SubagentType };
 
+/**
+ * Uncommitted, real-time progress of an agent's CURRENT turn.
+ *
+ * pi commits an `assistant` message to `session.messages` only at its
+ * `message_end` (verified against pi-agent-core: `processEvents` pushes on
+ * `message_end`, not during `message_start`/`message_update`). So while a
+ * response is still streaming — or while its first tool call is still being
+ * generated — `session.messages` holds no trace of it, and a poller reading
+ * only messages would see `hasWork = false` and report "still running".
+ *
+ * This record carries exactly the content that has NOT been committed yet, so
+ * `buildRunningProgressBlock` can show progress from the very first delta.
+ * Every field is cleared the moment its content commits (`message_end`) or the
+ * turn finishes (`turn_end`), so live lines never duplicate committed ones.
+ */
+export interface LiveProgress {
+  /** Assistant text streamed so far in the in-flight message (cleared at `message_end`). */
+  currentText?: string;
+  /** Tool calls generated in the in-flight message but not yet committed (cleared at `message_end`). */
+  recentToolCalls?: Array<{ name: string; input?: string }>;
+  /** Tool currently executing (`tool_execution_start` → `tool_execution_end`). */
+  activeToolName?: string;
+  /** One-line summary of the active tool's input. */
+  activeToolInput?: string;
+}
+
 export interface AgentRecord {
   id: string;
   type: SubagentType;
@@ -168,6 +194,8 @@ export interface AgentRecord {
   startedAt: number;
   completedAt?: number;
   session?: AgentSession;
+  /** Uncommitted live progress of the current running turn (see {@link LiveProgress}). */
+  liveProgress?: LiveProgress;
   abortController?: AbortController;
   promise?: Promise<string>;
   groupId?: string;

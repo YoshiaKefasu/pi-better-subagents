@@ -149,7 +149,7 @@ function formatRecord(record: AgentRecord, position: ResultPosition, range?: Res
     // running 中は tail 進捗（最新の発言・実行中ツールの入力）も添える —
     // ToDo と同じで、親のポーリングで「今どこまで進んだか」が読める。
     if (record.status === "running") {
-      const progress = buildRunningProgressBlock(record.session, range);
+      const progress = buildRunningProgressBlock(record, range);
       if (progress) return compose(head, progress);
     }
     return todosBlock ? `${head}\n\n${todosBlock}` : head;

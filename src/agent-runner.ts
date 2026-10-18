@@ -34,7 +34,7 @@ import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
 import { describeToolInput } from "./tool-input.js";
-import type { ResultDisplayMode, SubagentType, ThinkingLevel } from "./types.js";
+import type { LiveProgress, ResultDisplayMode, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -541,6 +541,12 @@ export interface RunOptions {
   /** Called on streaming text deltas from the assistant response. */
   onTextDelta?: (delta: string, fullText: string) => void;
   onSessionCreated?: (session: AgentSession) => void;
+  /**
+   * Called with the shared {@link LiveProgress} object on each relevant session
+   * event (same reference every time). Lets a caller park uncommitted current-turn
+   * progress on a record so pollers can see turn-1 progress before it commits.
+   */
+  onLiveProgress?: (live: LiveProgress) => void;
   /** Called at the end of each agentic turn with the cumulative count. */
   onTurnEnd?: (turnCount: number) => void;
   /**
@@ -677,6 +683,76 @@ function finalTurnError(session: AgentSession, startIndex = 0): string | undefin
  * Wire an AbortSignal to abort a session.
  * Returns a cleanup function to remove the listener.
  */
+/**
+ * Track an agent's CURRENT turn as {@link LiveProgress} — the content pi has
+ * streamed but not yet committed to `session.messages` (which happens only at
+ * `message_end`, then finalized at `turn_end`; verified against pi-agent-core's
+ * `processEvents`). While a response is streaming, `session.messages` holds no
+ * trace of it, so a poller reading only messages would miss the whole first
+ * turn — this tracker closes that window.
+ *
+ * Feed every session event to {@link handle}. It mutates ONE shared `live`
+ * object in place and calls `emit(live)` with the same reference, so the caller
+ * can park it on a record once and read through that reference at any time.
+ *
+ * - `message_start(assistant)` / `message_end(assistant)` / `turn_end` clear the
+ *   streaming text and streamed tool calls — by then the content is committed
+ *   to (or absent from) `session.messages`, so live lines must stop carrying it
+ *   (prevents duplication with the committed transcript).
+ * - `tool_execution_start` / `_end` set/clear the active tool. Those fire AFTER
+ *   the assistant message commits, so they only mark which committed call is
+ *   executing right now (complementary, not a repeat of the call itself).
+ */
+export function createLiveProgressTracker(emit: (live: LiveProgress) => void) {
+  const live: LiveProgress = {};
+  const clearMessage = () => {
+    live.currentText = undefined;
+    live.recentToolCalls = undefined;
+  };
+  return {
+    live,
+    handle(event: AgentSessionEvent): void {
+      if (event.type === "message_start" && event.message.role === "assistant") {
+        clearMessage();
+        emit(live);
+      } else if (event.type === "message_update") {
+        const e = event.assistantMessageEvent;
+        if (e.type === "text_delta") {
+          live.currentText = (live.currentText ?? "") + e.delta;
+          emit(live);
+        } else if (e.type === "toolcall_end") {
+          // A tool call fully generated but not yet committed (message_end still
+          // ahead) — the only window a first tool call is visible before commit.
+          if (!live.recentToolCalls) live.recentToolCalls = [];
+          live.recentToolCalls.push({
+            name: e.toolCall.name,
+            input: describeToolInput(e.toolCall.arguments),
+          });
+          emit(live);
+        }
+      } else if (event.type === "tool_execution_start") {
+        live.activeToolName = event.toolName;
+        live.activeToolInput = describeToolInput(event.args);
+        emit(live);
+      } else if (event.type === "tool_execution_end") {
+        if (live.activeToolName === event.toolName) {
+          live.activeToolName = undefined;
+          live.activeToolInput = undefined;
+        }
+        emit(live);
+      } else if (event.type === "message_end" && event.message.role === "assistant") {
+        clearMessage();
+        emit(live);
+      } else if (event.type === "turn_end") {
+        clearMessage();
+        live.activeToolName = undefined;
+        live.activeToolInput = undefined;
+        emit(live);
+      }
+    },
+  };
+}
+
 function forwardAbortSignal(session: AgentSession, signal?: AbortSignal): () => void {
   if (!signal) return () => {};
   const onAbort = () => session.abort();
@@ -1250,7 +1326,13 @@ export async function runAgent(
   let aborted = false;
 
   let currentMessageText = "";
+  // Uncommitted current-turn progress (turn-1 streaming window), parked on the
+  // caller's record via onLiveProgress so pollers see it before message_end.
+  const liveTracker = options.onLiveProgress
+    ? createLiveProgressTracker(options.onLiveProgress)
+    : undefined;
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
+    liveTracker?.handle(event);
     if (event.type === "turn_end") {
       turnCount++;
       options.onTurnEnd?.(turnCount);
@@ -1555,6 +1637,8 @@ export async function resumeAgent(
     onToolActivity?: (activity: ToolActivity) => void;
     onAssistantUsage?: (usage: LifetimeUsage) => void;
     onCompaction?: (info: { reason: "manual" | "threshold" | "overflow"; tokensBefore: number }) => void;
+    /** See RunOptions.onLiveProgress — uncommitted progress of this resume's turn. */
+    onLiveProgress?: (live: LiveProgress) => void;
     signal?: AbortSignal;
   } = {},
 ): Promise<{ text: string; failure?: string }> {
@@ -1565,8 +1649,16 @@ export async function resumeAgent(
   const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
 
-  const unsubEvents = (options.onToolActivity || options.onAssistantUsage || options.onCompaction)
+  // A resumed turn streams and commits exactly like a fresh one (only at
+  // message_end), so it needs the same live tracking — otherwise the resumed
+  // turn's in-flight text is invisible to a poller until it commits.
+  const liveTracker = options.onLiveProgress
+    ? createLiveProgressTracker(options.onLiveProgress)
+    : undefined;
+
+  const unsubEvents = (options.onToolActivity || options.onAssistantUsage || options.onCompaction || liveTracker)
     ? session.subscribe((event: AgentSessionEvent) => {
+        liveTracker?.handle(event);
         if (event.type === "tool_execution_start") options.onToolActivity?.({ type: "start", toolName: event.toolName });
         if (event.type === "tool_execution_end") options.onToolActivity?.({ type: "end", toolName: event.toolName });
         if (event.type === "message_end" && event.message.role === "assistant") {

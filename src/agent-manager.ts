@@ -1038,6 +1038,9 @@ export class AgentManager {
         this.onCompact?.(record, info);
         options.onCompaction?.(info);
       },
+      onLiveProgress: (live) => {
+        record.liveProgress = live;
+      },
       nestedRuntime: {
         manager: this,
         parentAgentId: id,
@@ -1299,6 +1302,9 @@ export class AgentManager {
           : `（ストリーム接続が切れました。エラー: ${failureSnippet}）\n続きを進めてください。`;
         const result = await resumeAgent(session, retryPrompt, {
           signal: record.abortController?.signal,
+          onLiveProgress: (live) => {
+            record.liveProgress = live;
+          },
           onToolActivity: (activity) => {
             if (activity.type === "end") record.toolUses++;
             options.onToolActivity?.(activity);
@@ -1641,6 +1647,9 @@ export class AgentManager {
           this.onCompact?.(record, info);
           options?.onCompaction?.(info);
         },
+        onLiveProgress: (live) => {
+          record.liveProgress = live;
+        },
         signal,
       });
       let finalText = text;
@@ -1773,6 +1782,9 @@ export class AgentManager {
         record.compactionCount++;
         this.onCompact?.(record, info);
         options.onCompaction?.(info);
+      },
+      onLiveProgress: (live) => {
+        record.liveProgress = live;
       },
       signal: abortController.signal,
     })

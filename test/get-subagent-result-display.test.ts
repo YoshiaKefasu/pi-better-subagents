@@ -296,4 +296,27 @@ describe("top-level get_subagent_result: todo block and result range", () => {
 
     await lifecycle.get("session_shutdown")?.({}, ctx());
   });
+
+  it("(C) 応答1件目ストリーミング中（assistant 未コミット）でも liveProgress から進捗が出る", async () => {
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+    // messages には最初の [User] しかない（assistant はまだ message_end 前）。
+    const id = await spawnRunning(tools, [{ role: "user", content: "全体を調査せよ" }]);
+    // record.liveProgress に未コミットの現行ターンを載せる（ストリーミング中）。
+    const record = (globalThis as any)[MANAGER_KEY].getRecord(id);
+    record.liveProgress = {
+      currentText: "ソースを確認しています",
+      recentToolCalls: [{ name: "bash", input: "command: ls -la src" }],
+    };
+
+    const out = textOf(await getResult(tools, { agent_id: id, wait: false }));
+    expect(out).toContain("Status: running");
+    expect(out).toContain("--- Current Progress (running) ---");
+    expect(out).toContain("[Assistant]: ソースを確認しています");
+    expect(out).toContain("[Tool: bash] command: ls -la src");
+    // まだ assistant が無い＝従来は still-running 固定文言になっていたはず。
+    expect(out.indexOf("--- Current Progress (running) ---")).toBeLessThan(out.indexOf("(Agent is still running"));
+
+    await lifecycle.get("session_shutdown")?.({}, ctx());
+  });
 });

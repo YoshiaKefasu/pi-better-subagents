@@ -3097,7 +3097,7 @@ Terse command-style prompts produce shallow, generic work.
       if (record.status === "running") {
         // running 中でも tail 進捗（最新の発言・実行中ツールの入力）を返す。
         // result 本文はまだ無いので、offset/limit はこの進捗テキストに窓を掛ける。
-        const progress = buildRunningProgressBlock(record.session, {
+        const progress = buildRunningProgressBlock(record, {
           offset: params.offset,
           limit: params.limit,
         });
