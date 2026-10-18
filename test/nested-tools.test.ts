@@ -369,6 +369,54 @@ describe("child-safe nested Agent tools", () => {
     expect(full).not.toContain("[Showing");
   });
 
+  it("running の子にも ToDo と tail 進捗（Current Progress）を表示する", async () => {
+    const [, getResult] = tools();
+    records.set("child-running", {
+      id: "child-running",
+      status: "running",
+      parentAgentId: "parent-1",
+      session: {
+        messages: [
+          { role: "user", content: "タスク指示" },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "まず構成を確認中" },
+              { type: "toolCall", name: "bash", arguments: { command: "ls -la src" } },
+            ],
+          },
+        ],
+      },
+    });
+    const todoTool = createNestedTodoTool({
+      manager: { getRecord: (id: string) => records.get(id) } as never,
+      parentAgentId: "child-running",
+    });
+    await todoTool.execute("t-set", {
+      op: "set",
+      todos: [{ content: "調査", status: "in_progress" }],
+    } as never, undefined, undefined, {} as never);
+
+    try {
+      const out = (await execute(getResult, { agent_id: "child-running" })).content[0].text as string;
+      expect(out).toContain("Agent child-running is running.");
+      expect(out).toContain("--- Subagent Todos ---\nTodos (1):\n[~] (t1) 調査");
+      expect(out).toContain("--- Current Progress (running) ---");
+      expect(out).toContain("[Assistant]: まず構成を確認中");
+      expect(out).toContain("[Tool: bash] command: ls -la src");
+      // ToDo → 進捗の順。
+      expect(out.indexOf("--- Subagent Todos ---")).toBeLessThan(out.indexOf("--- Current Progress (running) ---"));
+
+      // limit も進捗テキストに効く（最新1行だけ + 窓注記）。
+      const win = (await execute(getResult, { agent_id: "child-running", limit: 1 })).content[0].text as string;
+      expect(win).toContain("[Tool: bash] command: ls -la src");
+      expect(win).not.toContain("[Assistant]: まず構成を確認中");
+      expect(win).toContain("[Showing lines 3-3 of 3 lines (offset: 1, limit: 1)]");
+    } finally {
+      dropNestedTodos("child-running");
+    }
+  });
+
   it("reports a background child that fails to start as a tool error", async () => {
     // Under isolation: "worktree" the child is not running when spawn() returns
     // — the repo copy is awaited. The failure must reach the parent as an error

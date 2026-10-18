@@ -37,6 +37,7 @@ import { buildTodosHeaderBlock, resolveNestedTodoKey } from "./nested-todos.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, findOutputFile, getOutputTranscriptDefault, materializeSessionFromOutputFile, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
 import { applyResultRange } from "./result-range.js";
+import { buildRunningProgressBlock } from "./running-progress.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { ARCHIVE_DIR_NAME, archiveAgeMs, archiveSessions, DEFAULT_ARCHIVE_AGE_HOURS, DEFAULT_ARCHIVE_ENABLED, readArchiveConfig } from "./session-archive.js";
@@ -3094,7 +3095,15 @@ Terse command-style prompts produce shallow, generic work.
       if (todosBlock) output += `${todosBlock}\n\n`;
 
       if (record.status === "running") {
-        output += "Agent is still running. Use wait: true or check back later.";
+        // running 中でも tail 進捗（最新の発言・実行中ツールの入力）を返す。
+        // result 本文はまだ無いので、offset/limit はこの進捗テキストに窓を掛ける。
+        const progress = buildRunningProgressBlock(record.session, {
+          offset: params.offset,
+          limit: params.limit,
+        });
+        output += progress
+          ? `${progress}\n\n(Agent is still running. Use wait: true or check back later.)`
+          : "Agent is still running. Use wait: true or check back later.";
       } else if (record.status === "error") {
         output += `Error: ${record.error}${partialOutputSuffix(record)}`;
       } else {

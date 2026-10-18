@@ -2,6 +2,7 @@
  * get-subagent-result-display.test.ts — top-level get_subagent_result:
  * (A) subagent_todo の ToDo 一覧をステータスヘッダー直後に自動表示する
  * (B) limit / offset で結果を最新行基準に窓分けする（未指定なら全文＝後方互換）
+ * (C) running 中でも ToDo と tail 進捗（Current Progress）を返す
  *
  * REAL Agent tool + REAL get_subagent_result (foreground-result-retrieval
  * harness): the todo block is keyed off the live record (handle ?? id), which
@@ -17,7 +18,7 @@ vi.mock("../src/agent-runner.js", async () => {
   return { ...actual, runAgent: vi.fn() };
 });
 
-import { runAgent } from "../src/agent-runner.js";
+import { type RunResult, runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
 import { createNestedTodoTool, dropNestedTodos, resolveNestedTodoKey } from "../src/nested-todos.js";
 
@@ -77,6 +78,23 @@ async function spawnBackground(tools: Map<string, any>, responseText: string) {
   );
   const id = /Agent ID: (\S+)/.exec(textOf(res))?.[1];
   expect(id, "background spawn should return an agent id").toBeTruthy();
+  return id as string;
+}
+
+/** running のまま止まらないレコードを background spawn し、tail 観測用に session を差し込む。 */
+async function spawnRunning(tools: Map<string, any>, messages: unknown[]) {
+  // resolve しない promise ＝ 終わらないエージェント（常に running のまま）。
+  vi.mocked(runAgent).mockImplementation(() => new Promise<RunResult>(() => {}));
+  const res = await tools.get("Agent").execute("tc-spawn", {
+    prompt: "Perform a very thorough read-only codebase exploration.",
+    description: "Locate things",
+    subagent_type: "Explore",
+    run_in_background: true,
+  }, undefined, undefined, ctx());
+  const id = /Agent ID: (\S+)/.exec(textOf(res))?.[1];
+  expect(id, "background spawn should return an agent id").toBeTruthy();
+  const record = (globalThis as any)[MANAGER_KEY].getRecord(id);
+  record.session = { dispose: vi.fn(), messages };
   return id as string;
 }
 
@@ -190,6 +208,91 @@ describe("top-level get_subagent_result: todo block and result range", () => {
     const full = textOf(await getResult(tools, { agent_id: id }));
     expect(full).toContain(body);
     expect(full).not.toContain("[Showing");
+
+    await lifecycle.get("session_shutdown")?.({}, ctx());
+  });
+
+  it("(C) running 中でも ToDo 一覧と Current Progress（tail 進捗）が出る", async () => {
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+    const id = await spawnRunning(tools, [
+      { role: "user", content: "全体を調査せよ" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "まずソースを確認します" },
+          { type: "toolCall", name: "bash", arguments: { command: "ls -la src" } },
+        ],
+      },
+    ]);
+    await seedTodos(id, [{ content: "調査", status: "in_progress" }]);
+
+    // wait は付けない（実行中のまま観測するケース）。
+    const out = textOf(await getResult(tools, { agent_id: id, wait: false }));
+
+    expect(out).toContain("Status: running");
+    expect(out).toContain("--- Subagent Todos ---\nTodos (1):\n[~] (t1) 調査");
+    expect(out).toContain("--- Current Progress (running) ---");
+    expect(out).toContain("[Assistant]: まずソースを確認します");
+    expect(out).toContain("[Tool: bash] command: ls -la src");
+    // ToDo → 進捗 → still-running 注記の順。
+    expect(out.indexOf("--- Subagent Todos ---")).toBeLessThan(out.indexOf("--- Current Progress (running) ---"));
+    expect(out.indexOf("--- Current Progress (running) ---")).toBeLessThan(out.indexOf("(Agent is still running"));
+    expect(out).toContain("(Agent is still running. Use wait: true or check back later.)");
+
+    await lifecycle.get("session_shutdown")?.({}, ctx());
+  });
+
+  it("(C) running の Current Progress にも limit / offset が効く（未指定なら注記なし）", async () => {
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+    const id = await spawnRunning(tools, [
+      { role: "assistant", content: [{ type: "text", text: "step one" }] },
+      { role: "assistant", content: [{ type: "text", text: "step two" }] },
+      { role: "assistant", content: [{ type: "text", text: "step three" }] },
+    ]);
+
+    // limit:1 → 進捗の最新1行だけ + 窓注記。
+    const win = textOf(await getResult(tools, { agent_id: id, wait: false, limit: 1 }));
+    expect(win).toContain("[Assistant]: step three");
+    expect(win).not.toContain("step two");
+    expect(win).toContain("[Showing lines 3-3 of 3 lines (offset: 1, limit: 1)]");
+
+    // 未指定 → 進捗の全区間そのまま（注記なし）。
+    const full = textOf(await getResult(tools, { agent_id: id, wait: false }));
+    expect(full).toContain("[Assistant]: step one");
+    expect(full).toContain("[Assistant]: step three");
+    expect(full).not.toContain("[Showing");
+
+    await lifecycle.get("session_shutdown")?.({}, ctx());
+  });
+
+  it("(C) offset/limit 未指定の running 進捗は末尾 50 行に既定で畳まれる", async () => {
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+    // 12 メッセージ × 6 行 = 72 行 → 既定上限 50 行で窓が切り、注記が付く。
+    const messages = Array.from({ length: 12 }, (_, i) => ({
+      role: "assistant",
+      content: [{ type: "text", text: Array.from({ length: 6 }, (_, j) => `m${i + 1}-l${j + 1}`).join("\n") }],
+    }));
+    const id = await spawnRunning(tools, messages);
+
+    const out = textOf(await getResult(tools, { agent_id: id, wait: false }));
+    expect(out).toContain("m12-l6");
+    expect(out).not.toContain("m1-l1");
+    expect(out).toContain("[Showing lines 23-72 of 72 lines (offset: 1, limit: 50)]");
+
+    await lifecycle.get("session_shutdown")?.({}, ctx());
+  });
+
+  it("(C) 作業痕跡が無い running では従来どおりの still-running 文言のみ", async () => {
+    const { pi, tools, lifecycle } = makePi();
+    subagentsExtension(pi);
+    const id = await spawnRunning(tools, [{ role: "user", content: "まだ何も始めていない" }]);
+
+    const out = textOf(await getResult(tools, { agent_id: id, wait: false }));
+    expect(out).not.toContain("Current Progress");
+    expect(out).toContain("Agent is still running. Use wait: true or check back later.");
 
     await lifecycle.get("session_shutdown")?.({}, ctx());
   });

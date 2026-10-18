@@ -28,6 +28,7 @@ import {
   writeInitialEntry,
 } from "./output-file.js";
 import { applyResultRange, type ResultRange } from "./result-range.js";
+import { buildRunningProgressBlock } from "./running-progress.js";
 import { getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import type {
   AgentConfig,
@@ -145,6 +146,12 @@ function formatRecord(record: AgentRecord, position: ResultPosition, range?: Res
   }
   if (record.status === "queued" || record.status === "running") {
     const head = `Agent ${record.id} is ${record.status}.`;
+    // running 中は tail 進捗（最新の発言・実行中ツールの入力）も添える —
+    // ToDo と同じで、親のポーリングで「今どこまで進んだか」が読める。
+    if (record.status === "running") {
+      const progress = buildRunningProgressBlock(record.session, range);
+      if (progress) return compose(head, progress);
+    }
     return todosBlock ? `${head}\n\n${todosBlock}` : head;
   }
   // A truncated run must not read as a finished one. The top-level path carries
