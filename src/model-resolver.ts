@@ -2,6 +2,8 @@
  * Model resolution: exact match ("provider/modelId") with fuzzy fallback.
  */
 
+import { matchesEnabledModelPattern, readEnabledModels } from "./enabled-models.js";
+
 export interface ModelEntry {
   id: string;
   name: string;
@@ -12,6 +14,13 @@ export interface ModelRegistry {
   find(provider: string, modelId: string): any;
   getAll(): any[];
   getAvailable?(): any[];
+}
+
+export interface ResolveModelOptions {
+  /** Directory whose `.pi/settings.json` supplies `enabledModels`. Defaults to `process.cwd()`. */
+  cwd?: string;
+  /** Explicit `enabledModels` patterns; when given, settings are not read. */
+  enabledModels?: string[];
 }
 
 /**
@@ -36,16 +45,41 @@ export function describeModel(
  * Resolve a model string to a Model instance.
  * Tries exact match first ("provider/modelId"), then fuzzy match against all available models.
  * Returns the Model on success, or an error message string on failure.
+ *
+ * **enabledModels scoping.** When `enabledModels` is configured (pi's settings, or
+ * the `options.enabledModels` override), the candidate list is narrowed to the
+ * models those patterns select. That keeps the fuzzy matcher from wandering into
+ * unrelated providers and — the visible payoff — keeps the "Available models:"
+ * error listing short instead of dumping the whole registry.
+ *
+ * Exact `provider/modelId` matches are deliberately *not* scoped: an explicit
+ * choice should still resolve, and silently rewriting a pinned frontmatter model
+ * into the parent's model would be a worse failure than the one this guards
+ * against. `scopeModels` (opt-in) is the place where out-of-scope choices are
+ * refused.
  */
 export function resolveModel(
   input: string,
   registry: ModelRegistry,
+  options?: ResolveModelOptions | string,
 ): any | string {
-  // Available models (those with auth configured)
-  const all = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
-  const availableSet = new Set(all.map(m => `${m.provider}/${m.id}`.toLowerCase()));
+  const opts: ResolveModelOptions = typeof options === "string" ? { cwd: options } : (options ?? {});
+  const patterns = opts.enabledModels ?? readEnabledModels(opts.cwd ?? process.cwd());
 
-  // 1. Exact match: "provider/modelId" — only if available (has auth)
+  // Available models (those with auth configured)
+  const rawAll = (registry.getAvailable?.() ?? registry.getAll()) as ModelEntry[];
+  const availableSet = new Set(rawAll.map(m => `${m.provider}/${m.id}`.toLowerCase()));
+
+  // Candidate list for fuzzy matching and for the error listing. Falls back to
+  // the full set when the patterns select nothing, so a stale or typo'd
+  // `enabledModels` can never make every model unresolvable.
+  const scoped = patterns?.length
+    ? rawAll.filter(m => patterns.some(p => matchesEnabledModelPattern(p, m.provider, m.id)))
+    : [];
+  const all = scoped.length > 0 ? scoped : rawAll;
+
+  // 1. Exact match: "provider/modelId" — only if available (has auth). Unscoped
+  // by enabledModels; see the docstring above.
   const slashIdx = input.indexOf("/");
   if (slashIdx !== -1) {
     const provider = input.slice(0, slashIdx);
@@ -105,7 +139,12 @@ export function resolveModel(
   // named provider is preferred when present; this only kicks in when it isn't,
   // so the same model from another provider beats falling back to "inherit".
   if (slashIdx !== -1) {
-    const bare = resolveModel(input.slice(slashIdx + 1), registry);
+    const bare = resolveModel(input.slice(slashIdx + 1), registry, {
+      cwd: opts.cwd,
+      // `?? []` keeps the recursion from re-reading settings: an empty list
+      // means "no scoping", exactly like undefined.
+      enabledModels: patterns ?? [],
+    });
     if (typeof bare !== "string") return bare;
   }
 

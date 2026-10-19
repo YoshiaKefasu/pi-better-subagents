@@ -10,20 +10,20 @@
  * (array fields are replaced, not concatenated).
  *
  * **Limited subset of upstream's resolveModelScope.** We support exact
- * `provider/modelId` matching only. Upstream (pi-coding-agent's
- * `core/model-resolver.ts`) additionally supports glob patterns
- * (`*sonnet*`, `anthropic/*`), bare model IDs without provider, and
- * thinking-level suffixes (`provider/*:high`). Those forms are silently
- * ignored here.
+ * `provider/modelId` matching plus `*` / `?` glob patterns
+ * (`anthropic/*`, `cli-router/*`). Upstream (pi-coding-agent's
+ * `core/model-resolver.ts`) additionally supports bare model IDs without a
+ * provider and thinking-level suffixes (`provider/*:high`). Those forms are
+ * silently ignored here.
  *
- * In practice, pi's `/scoped-models` picker writes exact `provider/modelId`
- * entries, so the limitation is invisible for users who configure scope
- * through pi's UI. Hand-edited settings using globs or bare IDs will
- * produce an empty allowed set (scope check becomes a no-op).
+ * Glob semantics deliberately mirror upstream's minimatch usage: a `*` never
+ * crosses a `/`. `cli-router/*` therefore matches `cli-router/agy-gemini-3.8-flash`
+ * but *not* `cli-router/cb/deepseek-v4.1-flash` — which is why pi's own settings
+ * ship both a one-level and a two-level pattern.
  *
  * Example:
- *   enabledModels = ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6"]
- *   → resolves to { "anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6" }
+ *   enabledModels = ["anthropic/claude-sonnet-4-6", "anthropic/*"]
+ *   → resolves to every available anthropic model
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -71,9 +71,9 @@ export function readEnabledModels(cwd: string): string[] | undefined {
 /**
  * Resolve enabledModels patterns → Set<"provider/modelId"> (lowercase keys).
  *
- * Only exact `provider/modelId` patterns are matched (case-insensitive).
- * Patterns without a slash, with glob characters, or with a `:thinking`
- * suffix are silently dropped. See module-level docstring for rationale.
+ * Patterns are either exact `provider/modelId` or `*`/`?` globs, matched
+ * case-insensitively. Patterns without a slash, or with a `:thinking` suffix,
+ * are silently dropped. See module-level docstring for rationale.
  *
  * Cache: keyed on JSON.stringify(patterns) + mtime/size of *both*
  * project and global settings.json files. Re-resolves when either file
@@ -126,7 +126,7 @@ export function resolveEnabledModels(
   for (const pattern of patterns) {
     const trimmed = pattern.trim();
     if (!trimmed) continue;  // skip empty/whitespace
-    resolveExact(trimmed, available, allowed);
+    resolvePattern(trimmed, available, allowed);
   }
 
   const result = allowed.size > 0 ? allowed : undefined;
@@ -141,7 +141,7 @@ export function resolveEnabledModels(
 /**
  * True when `model` is in the allowed set. Centralizes the key format
  * (`provider/id` lowercase) so callers don't have to reproduce it —
- * both set-building (resolveExact) and lookup go through `modelKey`.
+ * both set-building (resolvePattern) and lookup go through `modelKey`.
  */
 export function isModelInScope(
   model: { provider: string; id: string },
@@ -156,25 +156,71 @@ function modelKey(model: { provider: string; id: string }): string {
 }
 
 /**
- * Resolve exact model pattern. Example: "google/gemma-4-31b-it".
+ * Resolve one pattern into the allowed set.
+ *
+ * Delegates the match itself to `matchesEnabledModelPattern` so set-building
+ * and the scope lookup in model-resolver.ts can never disagree about what a
+ * pattern means.
  */
-function resolveExact(
+function resolvePattern(
   pattern: string,
   available: ModelEntry[],
   allowed: Set<string>,
 ): void {
-  // "provider/modelId" — exact (colon is part of id, not split)
-  const slashIdx = pattern.indexOf("/");
-  if (slashIdx === -1) return; // bare modelId not supported
-
-  const provider = pattern.slice(0, slashIdx).toLowerCase();
-  const modelId = pattern.slice(slashIdx + 1).toLowerCase();
-  const exact = available.find(
-    m => m.provider.toLowerCase() === provider && m.id.toLowerCase() === modelId,
-  );
-  if (exact) {
-    allowed.add(modelKey(exact));
+  for (const m of available) {
+    if (matchesEnabledModelPattern(pattern, m.provider, m.id)) allowed.add(modelKey(m));
   }
 }
 
+/** True when the pattern carries `*`/`?` wildcards (upstream treats these as globs). */
+function isGlobPattern(pattern: string): boolean {
+  return pattern.includes("*") || pattern.includes("?");
+}
 
+/**
+ * True when `provider`/`modelId` is selected by `pattern`.
+ *
+ * Single source of truth for enabledModels matching — used both to build the
+ * allowed set here and to scope resolveModel's fuzzy candidates and its
+ * "Available models:" error listing.
+ *
+ * A pattern without a `/` is never a match: bare model ids are ambiguous across
+ * providers, and pi's picker always writes `provider/...`.
+ */
+export function matchesEnabledModelPattern(
+  pattern: string,
+  provider: string,
+  modelId: string,
+): boolean {
+  const trimmed = pattern.trim();
+  if (trimmed.indexOf("/") === -1) return false; // bare modelId not supported
+
+  const fullId = `${provider}/${modelId}`;
+  if (!isGlobPattern(trimmed)) return fullId.toLowerCase() === trimmed.toLowerCase();
+
+  // Same two-step test as upstream: the full `provider/id` first, then the bare
+  // id (which only helps for slash-containing ids like `cb/deepseek-v4.1-flash`).
+  const re = globToRegExp(trimmed);
+  return re.test(fullId) || re.test(modelId);
+}
+
+/**
+ * Compile a glob pattern, cached because every registry entry is tested against
+ * the same handful of patterns.
+ *
+ * `*` becomes `[^/]*` (not `.*`) to match upstream's minimatch semantics, where
+ * a wildcard never crosses a `/`.
+ */
+const globCache = new Map<string, RegExp>();
+
+function globToRegExp(pattern: string): RegExp {
+  const cached = globCache.get(pattern);
+  if (cached) return cached;
+  const source = pattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, "[^/]*")
+    .replace(/\?/g, "[^/]");
+  const re = new RegExp(`^${source}$`, "i");
+  globCache.set(pattern, re);
+  return re;
+}

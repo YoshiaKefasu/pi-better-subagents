@@ -172,6 +172,73 @@ describe("resolveEnabledModels", () => {
       const result = resolveEnabledModels(["Opus"], makeRegistry());
       expect(result).toBeUndefined();
     });
+
+    it("ignores a bare-id glob (no slash → not a provider pattern)", () => {
+      const result = resolveEnabledModels(["*opus*"], makeRegistry());
+      expect(result).toBeUndefined();
+    });
+  });
+
+  describe("glob patterns", () => {
+    it("expands `provider/*` to every model of that provider", () => {
+      const result = resolveEnabledModels(["anthropic/*"], makeRegistry());
+      expect(result).toEqual(new Set([
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-opus-4-5",
+        "anthropic/claude-haiku-4-5",
+        "anthropic/claude-sonnet-4-6",
+      ]));
+    });
+
+    it("supports `?` as a single-character wildcard", () => {
+      const result = resolveEnabledModels(["anthropic/claude-opus-4-?"], makeRegistry());
+      expect(result).toEqual(new Set(["anthropic/claude-opus-4-6", "anthropic/claude-opus-4-5"]));
+    });
+
+    it("is case-insensitive for globs", () => {
+      const result = resolveEnabledModels(["ANTHROPIC/Claude-Opus-*"], makeRegistry());
+      expect(result!.has("anthropic/claude-opus-4-6")).toBe(true);
+      expect(result!.has("anthropic/claude-haiku-4-5")).toBe(false);
+    });
+
+    it("does not let `*` cross a slash (mirrors upstream minimatch)", () => {
+      // `cli-router/*` must not reach a nested id like `cli-router/cb/deepseek`
+      const nested = [
+        { id: "agy-gemini-3.8-flash", name: "Gemini", provider: "cli-router" },
+        { id: "cb/deepseek-v4.1-flash", name: "DeepSeek", provider: "cli-router" },
+      ];
+      expect(resolveEnabledModels(["cli-router/*"], makeRegistry(nested)))
+        .toEqual(new Set(["cli-router/agy-gemini-3.8-flash"]));
+      // The second level needs its own pattern, as in pi's shipped settings.
+      expect(resolveEnabledModels(["cli-router/*", "cli-router/*/*"], makeRegistry(nested)))
+        .toEqual(new Set(["cli-router/agy-gemini-3.8-flash", "cli-router/cb/deepseek-v4.1-flash"]));
+    });
+
+    it("treats regex metacharacters in patterns literally", () => {
+      const dotted = [{ id: "mimo-v2.6-flash", name: "MiMo", provider: "kios" }];
+      // The `.` must not behave as "any char" — `mimo-v2X6-flash` should miss.
+      expect(resolveEnabledModels(["kios/mimo-v2.6-flash"], makeRegistry(dotted)))
+        .toEqual(new Set(["kios/mimo-v2.6-flash"]));
+      expect(resolveEnabledModels(["kios/mimo-v2X6-flash"], makeRegistry(dotted))).toBeUndefined();
+    });
+
+    it("mixes exact and glob patterns", () => {
+      const result = resolveEnabledModels(
+        ["google/gemma-4-31b-it", "anthropic/claude-haiku-*"],
+        makeRegistry(),
+      );
+      expect(result).toEqual(new Set(["google/gemma-4-31b-it", "anthropic/claude-haiku-4-5"]));
+    });
+
+    it("returns undefined when a glob matches nothing", () => {
+      expect(resolveEnabledModels(["nonexistent/*"], makeRegistry())).toBeUndefined();
+    });
+
+    it("only expands globs against available models", () => {
+      const available = [MODELS[0]]; // google only
+      const result = resolveEnabledModels(["anthropic/*"], makeRegistry(MODELS, available));
+      expect(result).toBeUndefined(); // no anthropic model is available
+    });
   });
 
 

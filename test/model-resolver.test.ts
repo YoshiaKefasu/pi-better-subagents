@@ -1,5 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, describe, expect, it } from "vitest";
 import { describeModel, type ModelRegistry, resolveModel } from "../src/model-resolver.js";
+
+// These tests exercise resolution in isolation, so point pi's agent dir at an
+// empty temp directory: otherwise `resolveModel` would read the developer's own
+// `enabledModels` and scope the candidate list under the assertions' feet.
+const EMPTY_AGENT_DIR = mkdtempSync(join(tmpdir(), "pi-resolver-agent-"));
+const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
+process.env.PI_CODING_AGENT_DIR = EMPTY_AGENT_DIR;
+afterAll(() => {
+  if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
+  rmSync(EMPTY_AGENT_DIR, { recursive: true, force: true });
+});
 
 // Mock model entries matching typical pi model registry shape
 const MODELS = [
@@ -254,6 +269,79 @@ describe("resolveModel", () => {
       const result = resolveModel("haiku", makeRegistry([]));
       expect(typeof result).toBe("string");
       expect(result).toContain("Model not found");
+    });
+  });
+
+  describe("enabledModels scoping", () => {
+    // A registry where most entries are noise: the user only enabled anthropic.
+    const NOISY = [
+      ...MODELS,
+      { id: "nvidia-nemotron-3", name: "Nemotron", provider: "nvidia" },
+      { id: "llama-4-405b", name: "Llama 4", provider: "meta" },
+    ];
+
+    it("lists only in-scope models in the error (no unrelated providers)", () => {
+      const result = resolveModel("nonexistent-xyz", makeRegistry(NOISY), {
+        enabledModels: ["anthropic/*"],
+      });
+      expect(typeof result).toBe("string");
+      expect(result).toContain("Available models:");
+      expect(result).toContain("anthropic/claude-opus-4-6");
+      expect(result).not.toContain("openai/gpt-4o");
+      expect(result).not.toContain("google/gemini-2.5-pro");
+      expect(result).not.toContain("nvidia/nvidia-nemotron-3");
+      expect(result).not.toContain("meta/llama-4-405b");
+    });
+
+    it("fuzzy match does not wander into out-of-scope providers", () => {
+      // "gpt" only exists on openai, which the patterns exclude.
+      const result = resolveModel("gpt", makeRegistry(NOISY), { enabledModels: ["anthropic/*"] });
+      expect(typeof result).toBe("string");
+      expect(result).toContain("Model not found: \"gpt\"");
+    });
+
+    it("still fuzzy-matches inside the scope", () => {
+      expect(resolveModel("sonnet", makeRegistry(NOISY), { enabledModels: ["anthropic/*"] }))
+        .toEqual(MODELS[1]);
+    });
+
+    it("leaves exact provider/modelId matches unscoped", () => {
+      // Explicit choice wins even outside enabledModels — silently swapping in
+      // another model would be worse than honouring the request.
+      expect(resolveModel("openai/gpt-4o", makeRegistry(NOISY), { enabledModels: ["anthropic/*"] }))
+        .toEqual(MODELS[3]);
+    });
+
+    it("falls back to the full list when the patterns match nothing", () => {
+      const result = resolveModel("nonexistent-xyz", makeRegistry(NOISY), {
+        enabledModels: ["stale-provider/*"],
+      });
+      expect(typeof result).toBe("string");
+      expect(result).toContain("openai/gpt-4o");
+      expect(result).toContain("anthropic/claude-opus-4-6");
+    });
+
+    it("lists everything when no patterns are given", () => {
+      const result = resolveModel("nonexistent-xyz", makeRegistry(NOISY), { enabledModels: [] });
+      expect(typeof result).toBe("string");
+      expect(result).toContain("openai/gpt-4o");
+      expect(result).toContain("nvidia/nvidia-nemotron-3");
+    });
+
+    it("respects an explicit exact pattern too", () => {
+      const result = resolveModel("nonexistent-xyz", makeRegistry(NOISY), {
+        enabledModels: ["anthropic/claude-haiku-4-5-20251001"],
+      });
+      expect(typeof result).toBe("string");
+      expect(result).toContain("anthropic/claude-haiku-4-5-20251001");
+      expect(result).not.toContain("openai/gpt-4o");
+    });
+
+    it("accepts a bare string third argument as cwd", () => {
+      // cwd has no .pi/settings.json → nothing is scoped → full list.
+      const result = resolveModel("nonexistent-xyz", makeRegistry(NOISY), EMPTY_AGENT_DIR);
+      expect(typeof result).toBe("string");
+      expect(result).toContain("openai/gpt-4o");
     });
   });
 });
