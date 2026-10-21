@@ -54,19 +54,64 @@ function firstLine(text: string, max: number): string {
   return line.length > max ? `${line.slice(0, max)}...` : line;
 }
 
-/** `usage.totalTokens`、無ければ内訳の合計。 */
-function usageTokens(usage: unknown): number {
-  const u = usage as { totalTokens?: unknown; input?: unknown; output?: unknown; cacheWrite?: unknown } | undefined;
-  if (!u || typeof u !== "object") return 0;
-  if (typeof u.totalTokens === "number") return u.totalTokens;
-  const num = (v: unknown) => (typeof v === "number" ? v : 0);
-  return num(u.input) + num(u.output) + num(u.cacheWrite);
-}
-
 /** `usage.cost.total`。 */
 function usageCost(usage: unknown): number {
   const cost = (usage as { cost?: { total?: unknown } } | undefined)?.cost;
   return typeof cost?.total === "number" ? cost.total : 0;
+}
+
+/**
+ * セッション全体の累計（トークン・コスト・ツール呼び出し数）。
+ *
+ * **生の entries 全体**を走査する — `buildSessionContext()` のメッセージ配列は
+ * compaction で古いターンが要約に置き換わるため、それだけを集計すると checkpoint
+ * 以降の分しか数えられず、長時間走ったエージェントほど過小になる。pi 本体の
+ * `getSessionStats()` と同じく `getEntries()`（全分岐・全履歴）を回す。
+ *
+ * トークンは `input + output + cacheWrite`（`usage.ts` の `getLifetimeTotal` と
+ * 同じ式）。`cacheRead` は「その1回の呼び出しで読み直された累積プレフィックス」
+ * なので、ターンをまたいで足すと同じプレフィックスを N 回数えることになる
+ * （issue #38）。live レコードの表示と食い違わないよう、ここでも外す。
+ *
+ * `usage` エントリと compaction / branch_summary の usage も加算する。
+ * どれも assistant メッセージとは別のエントリが運ぶ実支出で、二重計上には
+ * ならない（live 側の accumulator はこれを取りこぼすが、ディスク側は全部揃っている）。
+ */
+function aggregateSessionTotals(entries: SessionEntry[]): { tokens: number; cost: number; toolUses: number } {
+  let tokens = 0;
+  let cost = 0;
+  let toolUses = 0;
+  const add = (usage: unknown) => {
+    const u = usage as { input?: unknown; output?: unknown; cacheWrite?: unknown } | undefined;
+    if (!u || typeof u !== "object") return;
+    const num = (v: unknown) => (typeof v === "number" ? v : 0);
+    tokens += num(u.input) + num(u.output) + num(u.cacheWrite);
+    cost += usageCost(usage);
+  };
+
+  for (const entry of entries) {
+    if (entry.type === "usage") {
+      add(entry.usage);
+      continue;
+    }
+    if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage) {
+      add(entry.usage);
+      continue;
+    }
+    if (entry.type !== "message") continue;
+    const message = entry.message as unknown as Record<string, unknown>;
+    if (message.role === "toolResult") {
+      if (message.usage) add(message.usage);
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    const content = Array.isArray(message.content) ? (message.content as Array<Record<string, unknown>>) : [];
+    for (const part of content) {
+      if (part.type === "toolCall") toolUses++;
+    }
+    add(message.usage);
+  }
+  return { tokens, cost, toolUses };
 }
 
 /**
@@ -117,13 +162,14 @@ export function readSessionResultFromDisk(path: string): DiskSessionResult | und
   let status: DiskSessionResult["status"] = "completed";
   let result = "";
   let error: string | undefined;
-  let toolUses = 0;
-  let tokens = 0;
-  let cost = 0;
   let description: string | undefined;
   let todos: string | undefined;
   /** 最後に見た assistant メッセージ（終端状態はこれだけで決まる）。 */
   let lastAssistant: Record<string, unknown> | undefined;
+
+  // 集計は「現在の会話」ではなく raw entries 全体から。compaction で要約に
+  // 置き換わったターンのトークン・コスト・ツール呼び出しも実績として数える。
+  const totals = aggregateSessionTotals(entries);
 
   for (const msg of messages) {
     const role = msg.role;
@@ -146,11 +192,6 @@ export function readSessionResultFromDisk(path: string): DiskSessionResult | und
 
     if (role !== "assistant") continue;
 
-    for (const part of content ?? []) {
-      if (part.type === "toolCall") toolUses++;
-    }
-    tokens += usageTokens(msg.usage);
-    cost += usageCost(msg.usage);
     const text = extractText(content ?? []).trim();
     // 最後の「空でない」本文を採る: 最終ターンが空で死んでも直前の答えを残す。
     if (text) result = text;
@@ -180,5 +221,17 @@ export function readSessionResultFromDisk(path: string): DiskSessionResult | und
   const durationMs = Number.isFinite(firstAt) && Number.isFinite(lastAt) && lastAt >= firstAt ? lastAt - firstAt : 0;
 
   const type = name?.includes("#") ? name.split("#")[0] : name ?? "general-purpose";
-  return { type, name, status, result, error, toolUses, tokens, cost, durationMs, description, todos };
+  return {
+    type,
+    name,
+    status,
+    result,
+    error,
+    toolUses: totals.toolUses,
+    tokens: totals.tokens,
+    cost: totals.cost,
+    durationMs,
+    description,
+    todos,
+  };
 }

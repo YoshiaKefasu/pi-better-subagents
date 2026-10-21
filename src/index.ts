@@ -10,8 +10,9 @@
  *   /agents                 — Interactive agent management menu
  */
 
-import { type Dirent, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, type Dirent, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, getAgentDir, getSettingsListTheme, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Container, Key, matchesKey, type SettingItem, SettingsList, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "@sinclair/typebox";
@@ -387,27 +388,23 @@ async function findSessionOnDisk(
     /* ignore */
   }
 
-  // pi 本体の SessionManager.list はセッション dir 直下の *.jsonl しか見ない
-  // （archive/ 下には降りない）ため、session-archive が有効で子セッションが
-  // archive/ に移動していても見つけられるよう、フォーク側で archive dir を
-  // 直接走査する。2段階: (1) 常にヘッダ先頭行だけ読む id 照合（安価）。
-  // (2) まだヒットが無ければ session_info 名まで読む完全照合。live 側で既に
-  // ヒットがある場合のフル走査は省く（archive は move のため live と重複しない）。
-  if (trust?.sessionDir) {
-    const archived = scanArchiveSessions(trust.sessionDir, matchSession, hits.length === 0);
-    for (const hit of archived) hits.push(hit);
-  }
-
-  // 上の2経路は「最新の session_info 名」しか見ない。resume のたびに
-  // agent-runner が新しい短縮IDで setSessionName するため、初回起動時の名前
-  // (`reviewer#f2907f56`) は最新名から消え、その ID では引けなくなる。
-  // セッションファイルに残る歴代の session_info 名をすべて走査して救う。
-  // ミス時だけ走る（ヒット済みなら従来の結果をそのまま尊重し、名前の蓄積で
-  // 別ファイルが新たに「曖昧」になって既存の解決が壊れるのを避ける）。
+  // pi 本体の `SessionManager.list` はセッション dir 直下の `.jsonl` しか見ず、
+  // しかも**最新の** `session_info` 名しか読まない。二つの穴をここで埋める:
+  //
+  //   (a) `archive/` には降りない — session-archive が移動した子セッションを拾う。
+  //   (b) resume のたびに agent-runner が新しい短縮IDで setSessionName するため、
+  //       初回起動時の名前 (`reviewer#f2907f56`) は最新名から消える。
+  //
+  // 走査は「ミスした時だけ」1回。ヒット済みなら archive のヘッダ id だけを見る
+  // 安価なパスに留める（名前の蓄積で別ファイルが新たに「曖昧」になり、既存の
+  // 解決が壊れるのを避ける）。`scanSessionDirNames` は live と archive の両方を
+  // 1パスで見るので、同じディレクトリを 2 回舐めることはない。
   if (hits.length === 0) {
     for (const dir of sessionDirsFor(trust?.sessionDir, cwd)) {
       for (const hit of scanSessionDirNames(dir, matchSession)) hits.push(hit);
     }
+  } else if (trust?.sessionDir) {
+    for (const hit of scanArchiveSessions(trust.sessionDir, matchSession, false)) hits.push(hit);
   }
 
   // Nothing in any session dir. Last source: the agent's `.output` transcript,
@@ -437,6 +434,9 @@ function readArchivedSessionIdentity(
   return withName ? identity : { id: identity.id };
 }
 
+/** 先頭行（セッションヘッダ）だけを読むためのバッファ上限。 */
+const HEADER_READ_BYTES = 64 * 1024;
+
 /**
  * セッションファイル1本から読み取る識別情報。
  *
@@ -444,34 +444,84 @@ function readArchivedSessionIdentity(
  * - `latest`: pi 本体と同じ「最後の session_info」（明示クリアも反映）。
  * - `all`: 歴代の session_info 名すべて。resume のたびに名前が上書きされる
  *   ため、過去の短縮IDで引くにはこれが要る。
+ *
+ * ファイル全体を `readFileSync` しない — セッションファイルは会話全文なので
+ * 数MB になり得る。ヘッダは先頭 64KB から読み、名前は 64KB ずつ行単位で
+ * ストリームする（チャンク境界のマルチバイト文字は `StringDecoder` が持ち越す）。
+ * 同期 API なのは呼び出し元（`findSessionOnDisk`）が同期のまま使うため。
+ *
+ * `onHeader` が true を返したら、その場で打ち切る — ヘッダ id だけで当たった
+ * ファイルの本文を読み進めないための早期脱出。呼び出し側は自分の側でヒットを
+ * 記録する（戻り値には混ぜない）。
  */
 export function readSessionIdentity(
   path: string,
   names: "none" | "latest" | "all",
+  onHeader?: (identity: { id?: string; path: string }) => boolean,
 ): { id?: string; name?: string; names?: string[] } | undefined {
+  let fd: number | undefined;
   try {
-    const raw = readFileSync(path, "utf-8");
-    const newline = raw.indexOf("\n");
-    const header = JSON.parse(newline >= 0 ? raw.slice(0, newline) : raw) as { id?: unknown };
+    fd = openSync(path, "r");
+    const decoder = new StringDecoder("utf8");
+    const buffer = Buffer.allocUnsafe(HEADER_READ_BYTES);
+
+    // 1) ヘッダ: 先頭行までをバッファで読む（ファイル全体は読まない）。
+    //    小さなファイルはこの1回で全部読めるので、残りは `carry` に持ち越して
+    //    下の行処理に流す（読み直さない）。
+    const read = readSync(fd, buffer, 0, HEADER_READ_BYTES, 0);
+    const headText = decoder.write(buffer.subarray(0, read));
+    const newline = headText.indexOf("\n");
+    if (newline < 0 && read === HEADER_READ_BYTES) return undefined; // ヘッダが長すぎる
+    const header = JSON.parse(newline >= 0 ? headText.slice(0, newline) : headText) as { id?: unknown };
     const id = typeof header?.id === "string" ? header.id : undefined;
     if (names === "none") return { id };
+
+    const early = onHeader?.({ id, path });
+    if (early) return { id };
+
+    // 2) 名前: 行単位で読み、`session_info` を含む行だけ JSON.parse する。
     const collected: string[] = [];
-    for (const line of raw.split("\n")) {
-      if (!line.includes('"session_info"')) continue;
-      try {
-        const entry = JSON.parse(line) as { type?: unknown; name?: unknown };
-        if (entry.type === "session_info" && typeof entry.name === "string" && entry.name.trim()) {
-          collected.push(entry.name.trim());
-        }
-      } catch {
-        /* 1行の破損は無視して次へ */
+    let carry = newline >= 0 ? headText.slice(newline + 1) : "";
+    let position = read;
+    for (;;) {
+      // 直前の読みで残った行を先に処理する。
+      const lines = carry.split("\n");
+      carry = lines.pop() ?? "";
+      for (const line of lines) collectSessionInfoName(line, collected);
+
+      const n = readSync(fd, buffer, 0, HEADER_READ_BYTES, position);
+      if (n === 0) {
+        carry += decoder.end();
+        break;
       }
+      position += n;
+      carry += decoder.write(buffer.subarray(0, n));
     }
+    // 改行で終わらない最終行も見る。
+    collectSessionInfoName(carry, collected);
+
     if (names === "all") return { id, names: collected };
     // pi 本体と同様に最新の session_info 名を採用する（explicit clear 含む）。
     return { id, name: collected[collected.length - 1] };
   } catch {
     return undefined;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* 読み取り済みなので無視 */ }
+    }
+  }
+}
+
+/** `session_info` 行なら name を配列へ追加する。他の行は JSON.parse しない。 */
+function collectSessionInfoName(line: string, into: string[]): void {
+  if (!line.includes('"session_info"')) return;
+  try {
+    const entry = JSON.parse(line) as { type?: unknown; name?: unknown };
+    if (entry.type === "session_info" && typeof entry.name === "string" && entry.name.trim()) {
+      into.push(entry.name.trim());
+    }
+  } catch {
+    /* 1行の破損は無視して次へ */
   }
 }
 
@@ -508,11 +558,15 @@ function defaultSessionDirFor(cwd: string): string | undefined {
 }
 
 /**
- * セッションディレクトリ直下と `archive/` の各 `.jsonl` を開き、ファイル内に
- * 記録された **歴代すべての session_info 名** で照合する。
+ * セッションディレクトリ直下と `archive/` の各 `.jsonl` を 1 パスで走査し、
+ * ファイル内に記録された **歴代すべての session_info 名** で照合する。
  *
  * 1ファイルにつき複数の名前を試すため、`match` は名前ごとに呼ばれる。ヒット
  * した最初の名前で確定する（同じファイルを何度も積まない）。
+ *
+ * 読むのは 64KB ずつ。ヘッダ id だけで当たったファイルは本文を読まずに抜ける
+ * （`onHeader` の早期脱出）ので、過去セッションが大量にある miss パスでも
+ * 会話全文をメモリに載せない。
  * テスト用に export している。
  */
 export function scanSessionDirNames(
@@ -530,16 +584,24 @@ export function scanSessionDirNames(
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
       const path = join(dir, entry.name);
-      const identity = readSessionIdentity(path, "all");
-      if (!identity) continue;
+      // ヘッダ id で当たればその場で確定し、本文のストリームを避ける。
       let hit: { path: string; type: string; name?: string } | undefined;
-      for (const name of identity.names ?? []) {
-        hit = match({ id: identity.id, name, path });
-        if (hit) break;
-      }
-      // 名前が1つも無いセッションはヘッダ id だけで照合する。
-      if (!hit && (identity.names ?? []).length === 0) {
-        hit = match({ id: identity.id, path });
+      const identity = readSessionIdentity(path, "all", ({ id }) => {
+        if (!id) return false;
+        hit = match({ id, path });
+        return hit !== undefined;
+      });
+      if (!identity) continue;
+      if (!hit) {
+        // ヘッダ id では当たらなかったので、歴代の名前で照合する。
+        for (const name of identity.names ?? []) {
+          hit = match({ id: identity.id, name, path });
+          if (hit) break;
+        }
+        // 名前が1つも無いセッションはヘッダ id だけで照合する。
+        if (!hit && (identity.names ?? []).length === 0) {
+          hit = match({ id: identity.id, path });
+        }
       }
       if (hit) hits.push(hit);
     }

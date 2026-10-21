@@ -10,7 +10,7 @@
  *   (2) `scanSessionDirNames` — 歴代 session_info 名でのディスク検索
  *   (3) 実拡張の `get_subagent_result` — レコードが消えた状態での disk 復元
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ vi.mock("../src/agent-runner.js", async () => {
   return { ...actual, runAgent: vi.fn() };
 });
 
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension, { scanSessionDirNames } from "../src/index.js";
 import { readSessionResultFromDisk } from "../src/session-result.js";
@@ -61,6 +62,11 @@ const SHORT_ID = AGENT_ID.slice(0, 8);
  * `names` は時系列順: 初回起動の名前 → resume のたびに追記された名前。
  * pi 本体も runner も「最後の session_info」を現在名として読むので、ここで
  * 過去名が先頭に埋もれる形がそのまま再現になる。
+ *
+ * `preCompaction` を渡すと、compaction エントリの前に「要約された古いターン」を
+ * 書き込む — 集計が raw entries 全体を見ているか（過小になっていないか）を
+ * 確かめるためのもの。`firstKeptEntryId` を compaction 以降の先頭に合わせるので、
+ * `buildSessionContext()` からは古いターンが見えなくなる。
  */
 function writeSessionFile(
   path: string,
@@ -71,6 +77,10 @@ function writeSessionFile(
     stopReason?: string;
     errorMessage?: string;
     todoText?: string;
+    /** compaction で要約される側のターン（assistant の発言と usage）。 */
+    preCompaction?: { assistantText: string; toolCalls?: number; usage?: Record<string, unknown> };
+    /** compaction エントリの usage（要約生成そのものの支出）。 */
+    compactionUsage?: Record<string, unknown>;
   },
 ): void {
   const now = new Date(Date.now() - 60_000).toISOString();
@@ -83,12 +93,38 @@ function writeSessionFile(
     const id = `e${lines.length.toString().padStart(6, "0")}`;
     lines.push(JSON.stringify({ ...entry, id, parentId, timestamp: later }));
     parentId = id;
+    return id;
   };
   for (const name of opts.names) push({ type: "session_info", name });
   push({
     type: "message",
     message: { role: "user", content: [{ type: "text", text: "レビューして" }], timestamp: 0 },
   });
+
+  if (opts.preCompaction) {
+    const content: Record<string, unknown>[] = [{ type: "text", text: opts.preCompaction.assistantText }];
+    for (let i = 0; i < (opts.preCompaction.toolCalls ?? 0); i++) {
+      content.push({ type: "toolCall", id: `old-tc-${i}`, name: "read", arguments: { path: `old${i}.ts` } });
+    }
+    push({
+      type: "message",
+      message: {
+        role: "assistant",
+        content,
+        stopReason: "toolUse",
+        usage: opts.preCompaction.usage ?? {
+          input: 1000,
+          output: 200,
+          cacheRead: 5000,
+          cacheWrite: 0,
+          totalTokens: 1200,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 2.5 },
+        },
+        timestamp: 0,
+      },
+    });
+  }
+
   if (opts.todoText) {
     push({
       type: "message",
@@ -102,6 +138,19 @@ function writeSessionFile(
       },
     });
   }
+
+  // compaction は「次のエントリから先を残す」と宣言する。
+  const nextId = `e${(lines.length + 1).toString().padStart(6, "0")}`;
+  if (opts.preCompaction) {
+    push({
+      type: "compaction",
+      summary: "ここまでの要約",
+      firstKeptEntryId: nextId,
+      tokensBefore: 1200,
+      ...(opts.compactionUsage ? { usage: opts.compactionUsage } : {}),
+    });
+  }
+
   push({
     type: "message",
     message: {
@@ -175,6 +224,49 @@ describe("readSessionResultFromDisk", () => {
     writeSessionFile(file, { names: ["Explore"], stopReason: "aborted" });
 
     expect(readSessionResultFromDisk(file)!.status).toBe("stopped");
+  });
+
+  it("compaction 済みでも tokens / cost / toolUses は全履歴の累計", () => {
+    // buildSessionContext() は compaction 前のターンを要約に置き換えるので、
+    // それを集計元にすると checkpoint 以降しか数えられず過小になる。
+    // raw entries 全体（pi 本体の getSessionStats() と同じ範囲）で数える。
+    const dir = tempDir("pi-disk-result-");
+    const file = join(dir, "s.jsonl");
+    writeSessionFile(file, {
+      names: [`Explore#${SHORT_ID}`],
+      assistantText: "FINAL-ANSWER",
+      preCompaction: { assistantText: "old turn", toolCalls: 3 },
+      compactionUsage: {
+        input: 50,
+        output: 10,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 60,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.05 },
+      },
+    });
+
+    const restored = readSessionResultFromDisk(file)!;
+
+    // 前提の確認: compaction が効いていて、古いターンは現在の会話から消えている。
+    // （消えていないならこのテストは「全履歴集計」を何も証明していない。）
+    const contextText = SessionManager.open(file)
+      .buildSessionContext()
+      .messages.map(m => JSON.stringify(m.content))
+      .join("\n");
+    expect(contextText).not.toContain("old turn");
+
+    // 古いターン: input 1000 + output 200 + cacheWrite 0 = 1200 token / $2.50
+    // compaction:  50 + 10 = 60 token / $0.05
+    // 最新ターン:  100 + 20 = 120 token / $0.25
+    // cacheRead（5000）は live の getLifetimeTotal と同じく除外。
+    expect(restored.tokens).toBe(1380);
+    expect(restored.cost).toBeCloseTo(2.8);
+    // 古いターンの 3 件 + 最新ターンの 1 件
+    expect(restored.toolUses).toBe(4);
+    // 本文とステータスは「現在の会話」から: 要約前の古い発言を拾わない。
+    expect(restored.result).toBe("FINAL-ANSWER");
+    expect(restored.status).toBe("completed");
   });
 
   it("最後の subagent_todo 結果を todos として拾う", () => {
@@ -274,6 +366,39 @@ describe("scanSessionDirNames (歴代 session_info 名の走査)", () => {
     const dir = tempDir("pi-scan-names-");
     writeSessionFile(join(dir, "sub.jsonl"), { names: [] });
 
+    expect(scanSessionDirNames(dir, match(AGENT_ID))).toHaveLength(1);
+  });
+
+  it("64KB チャンク境界をまたぐ session_info も読める", () => {
+    // ストリーム読みは 64KB ずつ進むので、行がチャンク境界で切れると取りこぼす。
+    // ヘッダ直後に大きな発言を置き、名前をその後ろ（2つ目のチャンク以降）に
+    // 配置して、持ち越しロジックそのものを固定する。
+    const dir = tempDir("pi-scan-names-");
+    const big = "x".repeat(200 * 1024);
+    const now = new Date().toISOString();
+    const lines = [
+      JSON.stringify({ type: "session", version: 3, id: AGENT_ID, timestamp: now, cwd: "/p" }),
+      JSON.stringify({
+        type: "message",
+        id: "e1",
+        parentId: null,
+        timestamp: now,
+        message: { role: "user", content: [{ type: "text", text: big }], timestamp: 0 },
+      }),
+      // 200KB 以上進んだ後にある名前。
+      JSON.stringify({ type: "session_info", id: "e2", parentId: "e1", timestamp: now, name: `Explore#${SHORT_ID}` }),
+      JSON.stringify({
+        type: "message",
+        id: "e3",
+        parentId: "e2",
+        timestamp: now,
+        message: { role: "assistant", content: [{ type: "text", text: "done" }], stopReason: "stop", timestamp: 0 },
+      }),
+    ];
+    writeFileSync(join(dir, "big.jsonl"), lines.join("\n") + "\n", "utf-8");
+
+    expect(scanSessionDirNames(dir, match(SHORT_ID))).toHaveLength(1);
+    // ヘッダ id でも引ける（早期脱出パス）。
     expect(scanSessionDirNames(dir, match(AGENT_ID))).toHaveLength(1);
   });
 
@@ -437,10 +562,14 @@ describe("get_subagent_result の disk フォールバック", () => {
   it("生きている nested レコードは disk に落とさず非表示のまま", async () => {
     // nested の子は top-level のどの面からも見えない設計。disk フォールバックが
     // これを拾ってしまうと、その境界がここで破れる。
+    //
+    // disk 側には **実際に spawn された ID** のセッションを置く。固定 ID を
+    // 使うと、disk フォールバックが誤って発火しても別 ID を探すだけになり、
+    // 「レコードがあるので見つからない」のか「disk に無いので見つからない」
+    // のかが区別できなくなる。
     const { tools, lifecycle } = boot();
     const sessionDir = piSessionDir();
     mkdirSync(sessionDir, { recursive: true });
-    writeSessionFile(join(sessionDir, "sub.jsonl"), { names: [`Explore#${SHORT_ID}`] });
     const sessionCtx = ctx({
       sessionManager: { getSessionId: () => "s1", getBranch: () => [], getSessionDir: () => sessionDir },
     });
@@ -463,6 +592,15 @@ describe("get_subagent_result の disk フォールバック", () => {
     const id = /Agent ID: (\S+)/.exec(textOf(spawned))![1];
     const record = (globalThis as any)[MANAGER_KEY].getRecord(id);
     record.parentAgentId = "parent-1";
+
+    // そのIDのセッションファイルを disk に置く。もし nested ガードが無ければ、
+    // このファイルが復元されて NESTED-SECRET が漏れる。
+    writeSessionFile(join(sessionDir, "nested.jsonl"), {
+      id,
+      names: [`Explore#${id.slice(0, 8)}`],
+      assistantText: "NESTED-SECRET",
+    });
+    expect(existsSync(join(sessionDir, "nested.jsonl"))).toBe(true);
 
     const out = textOf(
       await tools.get("get_subagent_result").execute("tc-read", { agent_id: id }, undefined, undefined, sessionCtx),
