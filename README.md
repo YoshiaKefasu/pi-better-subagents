@@ -472,6 +472,8 @@ Check status and retrieve results from a background agent.
 
 If the agent used `subagent_todo`, its todo list (`--- Subagent Todos ---`, completed and in-progress tasks) is included automatically right after the status header — for the nested `get_subagent_result` too.
 
+**After a restart.** The result is answered from memory while the agent is live. Once that memory is gone — a fresh process, a session switch, or the 24h sweep — the tool falls back to the conversation file on disk (`<sessionDir>/<file>.jsonl`, including `archive/`) and rebuilds the answer from it: the final assistant text, the status (from how the last turn stopped: `error` → `error`, `aborted` → `stopped`, otherwise `completed`), tool uses, tokens, duration, and the last `subagent_todo` listing. `offset`/`limit`/`verbose` work the same way. The header names the source (`Source: recovered from session file …`) so a recovered answer is never mistaken for a live one. A session with no assistant turn yet is not recovered — that is `Agent not found`, not a completion.
+
 Cancelling a `wait: true` call (for example, with `Esc`) stops only the wait. The background agent keeps running, and its completion notification still arrives normally.
 
 ### `steer_subagent`
@@ -1064,6 +1066,7 @@ src/
   context.ts          # Parent conversation context for inherit_context
   settings.ts         # Persistent settings (~/.pi/agent/subagents.json + .pi/subagents.json)
   session-archive.ts  # Auto-archive stale subagent session transcripts into archive/
+  session-result.ts   # Read a finished agent's result back out of its session file (disk fallback)
   env.ts              # Environment detection (git, platform)
 
   workflow/

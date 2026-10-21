@@ -179,7 +179,12 @@ function createSession(finalText: string) {
     agent: { beforeToolCall: undefined } as {
       beforeToolCall?: (context: any, signal?: any) => Promise<any>;
     },
-    setSessionName: vi.fn(),
+    setSessionName: vi.fn((name: string) => {
+      session.sessionName = name;
+    }),
+    // Read by runAgent before re-stamping the name on a resume: the tokens of
+    // every earlier run have to survive (`type#handle#oldId8#newId8`).
+    sessionName: undefined as string | undefined,
     bindExtensions: vi.fn(async () => {}),
   };
   lastSession = session;
@@ -374,6 +379,38 @@ describe("agent-runner final output capture", () => {
     await runAgent(ctx, "Explore", "go", { pi, agentId: "a1b2c3d4e5f6" });
 
     expect(session.setSessionName).toHaveBeenCalledWith("Explore#a1b2c3d4");
+  });
+
+  it("keeps the tokens an earlier run stamped when a resume renames the session", async () => {
+    // resume のたびに新しい短縮IDが振られる。置換すると過去のIDがディスクから
+    // 消え、`get_subagent_result <初回ID>` が引けなくなる（本修正の症状）。
+    const { session } = createSession("NAMED");
+    session.sessionName = "Explore#auth-audit#11112222";
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "Explore", "carry on", {
+      pi,
+      agentId: "33334444-5555-6666-7777-888899990000",
+      handle: "explore",
+      resumeSessionFile: "/sessions/explore.jsonl",
+    });
+
+    expect(session.setSessionName).toHaveBeenCalledWith("Explore#auth-audit#11112222#explore#33334444");
+  });
+
+  it("does not duplicate a token the existing name already carries", async () => {
+    const { session } = createSession("NAMED");
+    session.sessionName = "Explore#explore#11112222";
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "Explore", "carry on", {
+      pi,
+      agentId: "11112222-aaaa-bbbb-cccc-ddddeeeeffff",
+      handle: "explore",
+      resumeSessionFile: "/sessions/explore.jsonl",
+    });
+
+    expect(session.setSessionName).toHaveBeenCalledWith("Explore#explore#11112222");
   });
 });
 

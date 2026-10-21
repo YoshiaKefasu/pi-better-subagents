@@ -615,6 +615,23 @@ export interface RunResult {
 }
 
 /**
+ * 既存のセッション名（`type#token#token`）をトークン配列に分解する。
+ *
+ * resume のたびに `setSessionName` が走るため、旧い名前を捨てると過去の
+ * 短縮IDがディスクから消え、`get_subagent_result` / `resume` がその ID で
+ * 引けなくなる。空トークンは落とし、大小の重複は元の表記を保って間引く。
+ */
+function existingNameTokens(name: string | undefined): string[] {
+  if (!name) return [];
+  const out: string[] = [];
+  for (const token of name.split("#")) {
+    const trimmed = token.trim();
+    if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+  }
+  return out;
+}
+
+/**
  * Subscribe to a session and collect the last assistant message text.
  * Returns an object with a `getText()` getter and an `unsubscribe` function.
  */
@@ -1280,10 +1297,24 @@ export async function runAgent(
   // The identity a resume needs once the record is gone: type first (it is what
   // the reader recognizes), then the names someone could type, then the short id
   // from a completion notification. `findSessionOnDisk` matches any `#` token.
-  const nameTokens = [baseSessionName];
-  if (options.handle) nameTokens.push(options.handle);
-  if (options.alias) nameTokens.push(options.alias);
-  if (options.agentId) nameTokens.push(options.agentId.slice(0, 8));
+  //
+  // A resume APPENDS to the existing name instead of replacing it. Every resume
+  // stamps a fresh short id, and a replacement would erase the ids the earlier
+  // runs were announced under — after which `get_subagent_result <first-id>`
+  // had nothing left on disk to match, even though the conversation was right
+  // there. Keeping the chain makes every historical token addressable forever
+  // (`code-reviewer#reviewer-tab#f2907f56#c0ac6ca2`).
+  const nameTokens = existingNameTokens(session.sessionName);
+  const push = (token: string | undefined) => {
+    if (token && !nameTokens.includes(token)) nameTokens.push(token);
+  };
+  // 既存名の先頭は旧い type 名であり得るので、現在の type を先頭に戻す。
+  if (nameTokens.length === 0 || nameTokens[0] !== baseSessionName) {
+    nameTokens.unshift(baseSessionName);
+  }
+  push(options.handle);
+  push(options.alias);
+  push(options.agentId?.slice(0, 8));
   session.setSessionName(nameTokens.join("#"));
 
   // Bind extensions so that session_start fires and extensions can initialize
@@ -1713,7 +1744,7 @@ export async function steerAgent(
  * progress). `full` (default) keeps the old shape: tool inputs as bare names,
  * tool results truncated at 200 chars.
  */
-export function getAgentConversation(session: AgentSession, resultDisplay: ResultDisplayMode = "full"): string {
+export function getAgentConversation(session: Pick<AgentSession, "messages">, resultDisplay: ResultDisplayMode = "full"): string {
   const collapsed = resultDisplay === "collapsed";
   const parts: string[] = [];
 

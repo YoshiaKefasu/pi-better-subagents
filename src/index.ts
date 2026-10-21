@@ -41,6 +41,7 @@ import { buildRunningProgressBlock } from "./running-progress.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { ARCHIVE_DIR_NAME, archiveAgeMs, archiveSessions, DEFAULT_ARCHIVE_AGE_HOURS, DEFAULT_ARCHIVE_ENABLED, readArchiveConfig } from "./session-archive.js";
+import { readSessionResultFromDisk } from "./session-result.js";
 import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
 import { getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type JoinMode, type NotificationDetails, type ResultDisplayMode, type SubagentType, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
@@ -397,6 +398,18 @@ async function findSessionOnDisk(
     for (const hit of archived) hits.push(hit);
   }
 
+  // 上の2経路は「最新の session_info 名」しか見ない。resume のたびに
+  // agent-runner が新しい短縮IDで setSessionName するため、初回起動時の名前
+  // (`reviewer#f2907f56`) は最新名から消え、その ID では引けなくなる。
+  // セッションファイルに残る歴代の session_info 名をすべて走査して救う。
+  // ミス時だけ走る（ヒット済みなら従来の結果をそのまま尊重し、名前の蓄積で
+  // 別ファイルが新たに「曖昧」になって既存の解決が壊れるのを避ける）。
+  if (hits.length === 0) {
+    for (const dir of sessionDirsFor(trust?.sessionDir, cwd)) {
+      for (const hit of scanSessionDirNames(dir, matchSession)) hits.push(hit);
+    }
+  }
+
   // Nothing in any session dir. Last source: the agent's `.output` transcript,
   // which for a run whose session was never persisted is the only copy of the
   // conversation left. Rebuilding one from it produces a real pi session, so it
@@ -419,29 +432,119 @@ function readArchivedSessionIdentity(
   path: string,
   withName: boolean,
 ): { id?: string; name?: string } | undefined {
+  const identity = readSessionIdentity(path, withName ? "latest" : "none");
+  if (!identity) return undefined;
+  return withName ? identity : { id: identity.id };
+}
+
+/**
+ * セッションファイル1本から読み取る識別情報。
+ *
+ * - `none`: ヘッダの id だけ（安価）。
+ * - `latest`: pi 本体と同じ「最後の session_info」（明示クリアも反映）。
+ * - `all`: 歴代の session_info 名すべて。resume のたびに名前が上書きされる
+ *   ため、過去の短縮IDで引くにはこれが要る。
+ */
+export function readSessionIdentity(
+  path: string,
+  names: "none" | "latest" | "all",
+): { id?: string; name?: string; names?: string[] } | undefined {
   try {
     const raw = readFileSync(path, "utf-8");
     const newline = raw.indexOf("\n");
     const header = JSON.parse(newline >= 0 ? raw.slice(0, newline) : raw) as { id?: unknown };
     const id = typeof header?.id === "string" ? header.id : undefined;
-    if (!withName) return { id };
-    // pi 本体と同様に最新の session_info 名を採用する（explicit clear 含む）。
-    let name: string | undefined;
+    if (names === "none") return { id };
+    const collected: string[] = [];
     for (const line of raw.split("\n")) {
       if (!line.includes('"session_info"')) continue;
       try {
         const entry = JSON.parse(line) as { type?: unknown; name?: unknown };
         if (entry.type === "session_info" && typeof entry.name === "string" && entry.name.trim()) {
-          name = entry.name.trim();
+          collected.push(entry.name.trim());
         }
       } catch {
         /* 1行の破損は無視して次へ */
       }
     }
-    return { id, name };
+    if (names === "all") return { id, names: collected };
+    // pi 本体と同様に最新の session_info 名を採用する（explicit clear 含む）。
+    return { id, name: collected[collected.length - 1] };
   } catch {
     return undefined;
   }
+}
+
+/**
+ * `findSessionOnDisk` が名前走査に使うディレクトリ一覧。
+ *
+ * `trust.sessionDir`（pi が握る実ディレクトリ）を最優先し、無ければ cwd から
+ * pi の既定セッションディレクトリを再現する。どちらも `archive/` も含める
+ * ため、呼び出し側は平坦なリストとして受け取る。
+ */
+function sessionDirsFor(sessionDir: string | undefined, cwd: string): string[] {
+  const dirs: string[] = [];
+  const push = (dir: string | undefined) => {
+    if (dir && !dirs.some(d => d.toLowerCase() === dir.toLowerCase())) dirs.push(dir);
+  };
+  push(sessionDir);
+  try {
+    push(defaultSessionDirFor(cwd));
+  } catch {
+    /* cwd から導けない場合は sessionDir だけで走査する */
+  }
+  return dirs;
+}
+
+/** cwd に対応する pi の既定セッションディレクトリ（`sessions/--<encoded>--`）。 */
+function defaultSessionDirFor(cwd: string): string | undefined {
+  const base = process.env.PI_CODING_AGENT_SESSION_DIR;
+  if (base) return base;
+  const agentDir = getAgentDir();
+  if (!agentDir) return undefined;
+  // pi 本体の `getDefaultSessionDirPath` と同じエンコード（先頭セパレータだけ剥がす）。
+  const encoded = `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+  return join(agentDir, "sessions", encoded);
+}
+
+/**
+ * セッションディレクトリ直下と `archive/` の各 `.jsonl` を開き、ファイル内に
+ * 記録された **歴代すべての session_info 名** で照合する。
+ *
+ * 1ファイルにつき複数の名前を試すため、`match` は名前ごとに呼ばれる。ヒット
+ * した最初の名前で確定する（同じファイルを何度も積まない）。
+ * テスト用に export している。
+ */
+export function scanSessionDirNames(
+  sessionDir: string,
+  match: (s: { name?: string; id?: string; path?: string }) => { path: string; type: string; name?: string } | undefined,
+): { path: string; type: string; name?: string }[] {
+  const hits: { path: string; type: string; name?: string }[] = [];
+  for (const dir of [sessionDir, join(sessionDir, ARCHIVE_DIR_NAME)]) {
+    let entries: Dirent<string>[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".jsonl")) continue;
+      const path = join(dir, entry.name);
+      const identity = readSessionIdentity(path, "all");
+      if (!identity) continue;
+      let hit: { path: string; type: string; name?: string } | undefined;
+      for (const name of identity.names ?? []) {
+        hit = match({ id: identity.id, name, path });
+        if (hit) break;
+      }
+      // 名前が1つも無いセッションはヘッダ id だけで照合する。
+      if (!hit && (identity.names ?? []).length === 0) {
+        hit = match({ id: identity.id, path });
+      }
+      if (hit) hits.push(hit);
+    }
+  }
+  return hits;
 }
 
 /**
@@ -3020,6 +3123,79 @@ Terse command-style prompts produce shallow, generic work.
 
   // ---- get_subagent_result tool ----
 
+  /**
+   * メモリにレコードが無いときの disk フォールバック。
+   *
+   * 再起動・セッション切替・24h のスイープでレコードは消えるが、会話ファイル
+   * (`<sessionDir>/<file>.jsonl`) は残る。`get_subagent_result` がここで
+   * `Agent not found` を返していたのが「ディスクにあるのに取れない」バグの本体。
+   *
+   * ファイルが見つからなければ undefined を返し、呼び出し側は従来どおり
+   * `Agent not found` に落ちる（振る舞いの後退は無い）。
+   */
+  async function buildResultFromDisk(
+    cwd: string,
+    agentId: string,
+    params: { offset?: number; limit?: number; verbose?: boolean },
+    toolCtx: ExtensionContext | undefined,
+  ): Promise<ReturnType<typeof textResult> | undefined> {
+    const knownSessionFiles = new Set<string>();
+    for (const rec of manager.listAgents()) {
+      if (rec.sessionFile) knownSessionFiles.add(rec.sessionFile);
+    }
+    const diskMatch = await findSessionOnDisk(cwd, agentId, {
+      sessionDir: toolCtx?.sessionManager?.getSessionDir?.() ?? currentCtx?.sessionManager?.getSessionDir?.(),
+      knownFiles: knownSessionFiles,
+    });
+    if (!diskMatch || !existsSync(diskMatch.path)) return undefined;
+
+    const restored = readSessionResultFromDisk(diskMatch.path);
+    if (!restored) return undefined;
+
+    const displayName = getDisplayName(restored.type);
+    const statsParts = [`Tool uses: ${restored.toolUses}`];
+    if (restored.tokens > 0) statsParts.push(formatTokens(restored.tokens));
+    if (showCost) {
+      const costText = formatCost(restored.cost);
+      if (costText) statsParts.push(`Cost: ${costText}`);
+    }
+    if (restored.durationMs > 0) statsParts.push(`Duration: ${formatMs(restored.durationMs)}`);
+
+    let output =
+      `Agent: ${agentId}\n` +
+      `Type: ${displayName} | Status: ${restored.status}${getStatusNote(restored.status)} | ${statsParts.join(" | ")}\n` +
+      `Description: ${restored.description ?? restored.name ?? "(recovered from disk)"}\n` +
+      `Source: recovered from session file ${basename(diskMatch.path)}\n\n`;
+
+    // セッション内に残った最後の subagent_todo 結果をヘッダー直後に添える。
+    if (restored.todos) output += `--- Subagent Todos ---\n${restored.todos}\n\n`;
+
+    if (restored.status === "error") {
+      output += `Error: ${restored.error ?? "unknown error"}`;
+      if (restored.result) output += `\n\nPartial output before the failure:\n${restored.result}`;
+    } else {
+      output += applyResultRange(restored.result || "No output.", {
+        offset: params.offset,
+        limit: params.limit,
+      });
+    }
+
+    if (params.verbose) {
+      try {
+        const reopened = SessionManager.open(diskMatch.path);
+        const conversation = getAgentConversation(
+          { messages: reopened.buildSessionContext().messages },
+          getResultDisplay(),
+        );
+        if (conversation) output += `\n\n--- Agent Conversation ---\n${conversation}`;
+      } catch {
+        /* 会話の復元は best-effort（本体の結果は既に出ている） */
+      }
+    }
+
+    return textResult(output);
+  }
+
   registerToolReportingUsage(defineTool({
     name: SUBAGENT_TOOL_NAMES.GET_RESULT,
     label: "Get Agent Result",
@@ -3049,9 +3225,24 @@ Terse command-style prompts produce shallow, generic work.
         description: "Skip this many latest lines before taking limit lines (1-indexed: 1 = start from the very latest line). Default: 1.",
       })),
     }),
-    execute: async (_toolCallId, params, signal, _onUpdate, _ctx) => {
+    execute: async (_toolCallId, params, signal, _onUpdate, toolCtx) => {
       const record = resolveAgentRef(params.agent_id);
-      if (!record || !isTopLevelAgent(record)) {
+      // A live record that belongs to someone else (nested, or a workflow's) is
+      // hidden from this surface outright — falling through to disk would undo
+      // that, so the ownership check refuses before the fallback.
+      if (record && !isTopLevelAgent(record)) {
+        return textResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
+      }
+      if (!record) {
+        // Memory に無い = 再起動 / セッション切替 / 24h 経過でレコードが消えた。
+        // 会話ファイルはディスクに残っているので、そこから結果を組み立てる。
+        const fromDisk = await buildResultFromDisk(
+          toolCtx?.cwd ?? currentCtx?.cwd ?? process.cwd(),
+          params.agent_id,
+          params,
+          toolCtx,
+        );
+        if (fromDisk) return fromDisk;
         return textResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
       }
 
