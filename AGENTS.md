@@ -41,19 +41,19 @@ Read the file that covers a surface before changing its behavior; update it in t
 
 - After code changes (not docs), run the full check suite and fix all errors and warnings:
   ```bash
-  npm run check       # lint + typecheck + test (what CI runs)
+  bun run check       # lint + typecheck + test (what CI runs)
   ```
   The steps individually, when you need to isolate a failure:
   ```bash
-  npm run lint        # biome
-  npm run typecheck   # tsc --noEmit
-  npm run test        # vitest run
+  bun run lint        # biome
+  bun run typecheck   # tsc --noEmit
+  bun run test        # bun test (Bun-native runner, no node.exe)
   ```
-- `npm run lint:fix` auto-fixes most style issues.
-- `npm run test` runs the whole suite, including `*-e2e.test.ts` files. To iterate on a single file, run it directly: `npx vitest run test/<file>.test.ts`.
+- `bun run lint:fix` auto-fixes most style issues.
+- `bun run test` runs the whole suite, including `*-e2e.test.ts` files, via `bun test` (Bun's native runner — the `from "vitest"` imports are handled by Bun's vitest-compat layer, so test sources are unchanged). It runs sequentially (`--parallel=1`) because the default parallel mode deadlocks on the e2e files that boot real pi sessions. To iterate on a single file, run it directly: `bun test test/<file>.test.ts`.
 - If you create or modify a test file, run it and iterate on the test or implementation until it passes.
-- `npm run build` compiles with `tsc`; run it only when verifying the build output or when requested.
-- `npm run bench` runs the benchmarks in `test/perf/*.bench.ts` (absolute timings, ~1 min). Opt-in: it is not part of the check suite, and `npm run test` never picks bench files up. `npm run bench:ab -- <ref>` benchmarks the working tree against another commit and prints the delta — use it for a PR's `## Performance` section. The `*.perf.test.ts` guards beside them assert operation counts, not time, and DO run in the normal suite.
+- `bun run build` compiles with `tsc`; run it only when verifying the build output or when requested.
+- `bun run bench` runs the benchmarks in `test/perf/*.bench.ts` (absolute timings, ~1 min). Opt-in: it is not part of the check suite, and `bun test` never picks bench files up (Bun only auto-discovers `*.test.ts`/`*.spec.ts`). `bun run bench:ab -- <ref>` benchmarks the working tree against another commit and prints the delta — use it for a PR's `## Performance` section. The `*.perf.test.ts` guards beside them assert operation counts, not time, and DO run in the normal suite.
 - For ad-hoc scripts, write them to a temp file (e.g. `/tmp`), run, edit if needed, remove when done. Don't embed multi-line scripts in `bash` commands.
 
 ## Git
@@ -98,7 +98,7 @@ Write the body to a temp file and pass `--body-file` (`gh pr create`, `gh pr edi
 
 Add sections a change needs; use fenced `text` blocks or screenshots for UI changes.
 
-Testing section: paste real results (`npm run lint`, `npm run typecheck`, `npm run build`, `npm run test` with pass/skip/file counts), not "tests pass". Mutation-check every new assertion — break the source line, confirm red, restore — and say what you broke.
+Testing section: paste real results (`bun run lint`, `bun run typecheck`, `bun run build`, `bun run test` with pass/skip/file counts), not "tests pass". Mutation-check every new assertion — break the source line, confirm red, restore — and say what you broke.
 
 ### Reviewing PRs
 
@@ -136,13 +136,13 @@ Before a release:
 - Update `README.md` if user-facing behavior changed (features list, settings, usage), and the matching guide in `docs/` if the change touches workflows or the event/RPC surface.
 - Run the full check suite plus the e2e tests, and fix anything that fails:
   ```bash
-  npm run check                    # lint + typecheck + test
-  npm run test:e2e                 # faux/scripted e2e — no network, no keys
-  npm run build
+  bun run check                    # lint + typecheck + test
+  bun run test:e2e                 # faux/scripted e2e — no network, no keys
+  bun run build
   ```
 - For a real pre-publish smoke test, run the **live** e2e against an actual model:
   ```bash
-  PI_E2E_LIVE=1 npm run test:e2e   # uses your local `pi` login; optional PI_PROVIDER / PI_MODEL
+  PI_E2E_LIVE=1 bun run test:e2e   # uses your local `pi` login; optional PI_PROVIDER / PI_MODEL
   ```
   `PI_E2E_LIVE=1` swaps the scripted faux suite for the live one (the faux suite is `skipIf(LIVE)`).
   (`prepublishOnly` runs lint + typecheck + test + build; the live e2e is the smoke test to run by hand before publishing.)

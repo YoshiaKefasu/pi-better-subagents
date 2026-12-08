@@ -234,7 +234,7 @@ By default, every agent streams its full conversation to a per-subagent transcri
   transcript: ~/.pi/agent/tmp/subagents-output/home-user-project/sess-1/tasks/agent-abc123.output
 ```
 
-Group completions render each agent as a separate block. The LLM receives structured `<task-notification>` XML for parsing, while the user sees the themed visual.
+Group completions render each agent as a separate block. The LLM receives a plain-text notification as a `user` turn — a format the orchestrator may imitate rather than act on, so keep result text plain rather than XML-shaped. The user sees the themed visual.
 
 A stream-interrupted turn that is automatically retried keeps streaming into the same `.output` file: the retry re-prompts the live session while the run's subscription is still attached, so the continuation lands in the transcript like any other turn (flushed per `turn_end`, with a final flush at settle).
 
@@ -747,6 +747,7 @@ Configured in **pi's settings** (`~/.pi/agent/settings.json` and `.pi/settings.j
 | `subagents-retry.transientBaseDelayMs` | `0` | Base delay for transient retries in ms (0–300000). Backs off exponentially (`base × 2^(n-1)`). `0` = immediate retry with no wait. |
 | `subagents-retry.transientBackoffCapMs` | `60000` | Ceiling for the transient backoff in ms (0–600000). |
 | `subagents-retry.maxElapsedMs` | `180000` | Hard time budget for the whole retry loop in ms (0–3600000). `0` disables the check. |
+| `subagents-retry.streamIdleTimeoutMs` | `180000` | How long the upstream may stay silent (no events at all) before the runner aborts the session and surfaces a retryable `response idle timeout` (0–3600000). Tool-execution and context-compaction windows are excluded — a long bash command or compaction never trips it. `0` disables the guard. When this equals `maxElapsedMs`, an idle timeout still gets one retry past the time budget (min 2 attempts), so a silent upstream is resent at least once. |
 
 Failures are classified once, in this precedence order:
 
@@ -1020,7 +1021,7 @@ docs/                 # Long-form guides (shipped to npm; README links out to th
 examples/
   workflows/          # Runnable examples, executed by test/workflow-examples.test.ts
   agent-tool-description.md
-test/                 # vitest suite; e2e/ and perf/ subdirectories
+test/                 # bun test suite; e2e/ and perf/ subdirectories
 src/
   index.ts            # Extension entry: tool/command registration, /agents menu, rendering
   types.ts            # Type definitions (AgentConfig, AgentRecord, etc.)

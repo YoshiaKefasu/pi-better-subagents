@@ -28,7 +28,8 @@ import { inChildSessionContext } from "./child-context.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
 import { GroupJoinManager } from "./group-join.js";
-import { applyResumeModel, isolationParam, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "./invocation-config.js";
+import { applyResumeModel, guardModelLock, isolationParam, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "./invocation-config.js";
+import { resetLoopGuard } from "./loop-guard.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
 import { parseModelChain } from "./model-fallback-chain.js";
@@ -43,7 +44,7 @@ import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { ARCHIVE_DIR_NAME, archiveAgeMs, archiveSessions, DEFAULT_ARCHIVE_AGE_HOURS, DEFAULT_ARCHIVE_ENABLED, readArchiveConfig } from "./session-archive.js";
 import { readSessionResultFromDisk } from "./session-result.js";
-import { applyAndEmitLoaded, loadSettings, type SubagentsSettings, saveAndEmitChanged, type ToolDescriptionMode } from "./settings.js";
+import { applyAndEmitLoaded, isAllowModelFallback, isLoopDetectionEnabled, loadSettings, type SubagentsSettings, saveAndEmitChanged, setAllowModelFallback, setLoopDetectionEnabled, type ToolDescriptionMode } from "./settings.js";
 import { getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type JoinMode, type NotificationDetails, type ResultDisplayMode, type SubagentType, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
@@ -64,11 +65,11 @@ import {
   type Theme,
   type UICtx,
 } from "./ui/agent-widget.js";
-import { FleetList, type FleetUICtx, type FleetWorkflow } from "./ui/fleet-list.js";
+import { FleetList, type FleetUICtx } from "./ui/fleet-list.js";
 import { showSchedulesMenu } from "./ui/schedule-menu.js";
 import { selectItem } from "./ui/select-item.js";
 import { renderWorkflowCard, renderWorkflowEntryCard } from "./ui/workflow-card.js";
-import { openWorkflowFromFleet, showWorkflowsMenu, type WorkflowMenuDeps } from "./ui/workflow-menu.js";
+import { showWorkflowsMenu, type WorkflowMenuDeps } from "./ui/workflow-menu.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, PendingUsagePool, toReportedUsage } from "./usage.js";
 import { decideWorkflowCollision, FOREIGN_WORKFLOW_TOOL_NAMES } from "./workflow/collisions.js";
 import { WORKFLOW_ENTRY_TYPE, type WorkflowEntryData, workflowEntryData } from "./workflow/entry.js";
@@ -81,7 +82,6 @@ import { resolveWorkflowScript } from "./workflow/saved.js";
 import { completeWorkflowTask, createWorkflowTask, failWorkflowTask, formatWorkflowNotification, resolveResumeTarget, updateWorkflowProgressBatch, type WorkflowTask, workflowResultText, workflowRunId } from "./workflow/task.js";
 import { fullWorkflowToolDescription } from "./workflow/tool-description.js";
 import { isWorktreeIsolationEnabled, setWorktreeIsolationEnabled } from "./worktree.js";
-import { escapeXml } from "./xml.js";
 
 // ---- Shared helpers ----
 
@@ -111,14 +111,20 @@ function formatLifetimeTokens(o: { lifetimeUsage: LifetimeUsage }): string {
 /**
  * Create an AgentActivity state and spawn callbacks for tracking tool usage.
  * Used by both the spawn path and the queue drain to avoid duplication.
+ *
+ * `onStreamUpdate` is the coalesced repaint hook: each streaming callback
+ * invokes it so a registered surface (widget / conversation viewer) can
+ * repaint on the delta instead of waiting for the 80ms poll. Callers that
+ * pass nothing keep the poll-only behavior (no-op optional call).
  */
-function createActivityTracker(maxTurns?: number, onStreamUpdate?: () => void) {
+export function createActivityTracker(maxTurns?: number, onStreamUpdate?: () => void) {
   const state: AgentActivity = {
     activeTools: new Map(),
     toolUses: 0,
     turnCount: 1,
     maxTurns,
     responseText: "",
+    thinkingText: "",
     session: undefined,
   };
 
@@ -126,6 +132,13 @@ function createActivityTracker(maxTurns?: number, onStreamUpdate?: () => void) {
     onToolActivity: (activity: { type: "start" | "end"; toolName: string }) => {
       if (activity.type === "start") {
         state.activeTools.set(activity.toolName + "_" + Date.now(), activity.toolName);
+        // A tool window supersedes whatever the model was streaming — the live
+        // line is now the tool's name. Without clearing, a short response or
+        // thinking line from before the call would stay parked in the tracker
+        // and (after the tool ends) mask the *next* turn's reasoning stream,
+        // which `describeActivity` reads as stale-but-truthy response text.
+        state.responseText = "";
+        state.thinkingText = "";
       } else {
         for (const [key, name] of state.activeTools) {
           if (name === activity.toolName) { state.activeTools.delete(key); break; }
@@ -136,6 +149,18 @@ function createActivityTracker(maxTurns?: number, onStreamUpdate?: () => void) {
     },
     onTextDelta: (_delta: string, fullText: string) => {
       state.responseText = fullText;
+      // Visible text has begun, so the reasoning that preceded it is no longer
+      // the live activity — the response line takes over from here.
+      state.thinkingText = "";
+      onStreamUpdate?.();
+    },
+    onThinkingDelta: (_delta: string, fullText: string) => {
+      state.thinkingText = fullText;
+      // Mirror `onTextDelta`: reasoning is the live activity again (typically
+      // the next turn, after a tool call cleared both). Clearing here is what
+      // lets `describeActivity` drop from a parked `responseText` to the tail
+      // of the streaming reasoning instead of showing the old answer forever.
+      state.responseText = "";
       onStreamUpdate?.();
     },
     onTurnEnd: (turnCount: number) => {
@@ -180,37 +205,54 @@ function getStatusLabel(status: string, error?: string): string {
  * only extreme runaway output gets trimmed. */
 const DEFAULT_RESULT_MAX_LEN = 100_000;
 
-/** Format a structured task notification matching Claude Code's <task-notification> XML. */
+/** Format a completion notification the parent model reads.
+ *
+ * Deliberately NOT XML. A `<task-notification>` block looks like model output,
+ * so orchestrators occasionally parrot it back verbatim. A plain system notice
+ * reads as host scaffolding, not as a format to echo. It is delivered as a
+ * `subagent-notification` custom message, which pi's `convertToLlm` flattens
+ * into a `user` turn — a format the model may imitate rather than act on.
+ */
 function formatTaskNotification(record: AgentRecord, resultMaxLen: number = DEFAULT_RESULT_MAX_LEN, showCost = false): string {
   const status = getStatusLabel(record.status, record.error);
   const durationMs = record.completedAt ? record.completedAt - record.startedAt : 0;
   const totalTokens = getLifetimeTotal(record.lifetimeUsage);
   const contextPercent = getSessionContextPercent(record.session);
-  const ctxXml = contextPercent !== null ? `<context_percent>${Math.round(contextPercent)}</context_percent>` : "";
-  const compactXml = record.compactionCount ? `<compactions>${record.compactionCount}</compactions>` : "";
+  const compactNote = record.compactionCount ? ` · ${record.compactionCount} compaction${record.compactionCount === 1 ? "" : "s"}` : "";
   // Only under `showCost`: this is LLM context, and a figure the orchestrator
   // did not ask for is a figure it may start reporting unprompted.
   const cost = showCost ? getLifetimeCost(record.lifetimeUsage) : 0;
-  const costXml = cost > 0 ? `<estimated_cost_usd>${cost.toFixed(4)}</estimated_cost_usd>` : "";
+  const costNote = cost > 0 ? ` · ~$${cost.toFixed(4)}` : "";
 
   const shouldTruncate = resultMaxLen > 0 && (record.result?.length ?? 0) > resultMaxLen;
-  const resultPreview = record.result
+  // Plain text now, so the result goes through verbatim — no XML escaping, which
+  // would mangle a report that itself discusses `<tag>`s.
+  const resultText = record.result
     ? shouldTruncate
       ? record.result.slice(0, resultMaxLen) + "\n...(truncated, use get_subagent_result for full output)"
       : record.result
     : "No output.";
 
+  const stats = [
+    `${totalTokens} tokens`,
+    `${record.toolUses} tool use${record.toolUses === 1 ? "" : "s"}`,
+    contextPercent !== null ? `context ${Math.round(contextPercent)}%` : null,
+    `${durationMs}ms`,
+  ].filter(Boolean).join(" · ");
+
+  const meta = [
+    record.outputFile ? `Transcript: ${record.outputFile}` : null,
+    record.toolCallId ? `Tool use: ${record.toolCallId}` : null,
+  ].filter(Boolean).join("\n");
+
   return [
-    `<task-notification>`,
-    `<task-id>${record.id}</task-id>`,
-    record.toolCallId ? `<tool-use-id>${escapeXml(record.toolCallId)}</tool-use-id>` : null,
-    record.outputFile ? `<output-file>${escapeXml(record.outputFile)}</output-file>` : null,
-    `<status>${escapeXml(status)}</status>`,
-    `<summary>Agent "${escapeXml(record.description)}" ${record.status}${getStatusNote(record.status)}</summary>`,
-    `<result>${escapeXml(resultPreview)}</result>`,
-    `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}${costXml}<duration_ms>${durationMs}</duration_ms></usage>`,
-    `</task-notification>`,
-  ].filter(Boolean).join('\n');
+    `Agent: ${record.description} (${status})`,
+    `ID: ${record.id}`,
+    meta ? meta + "\n" : null,
+    `Usage: ${stats}${compactNote}${costNote}`,
+    "Result:",
+    resultText,
+  ].filter(v => v !== null && v !== "").join("\n");
 }
 
 /** Build notification details for the custom message renderer. */
@@ -847,11 +889,32 @@ export default function (pi: ExtensionAPI) {
   // A queued result wait must observe completion before its held notification
   // can fire, so successful waits can still suppress that redundant nudge.
   const QUEUE_WAIT_POLL_MS = Math.floor(NUDGE_HOLD_MS / 4);
+  // 親がラン中（ツールを連続実行中）の間は完了通知を送らず保留する。さもないと
+  // ホールド時間（200ms）で followUp キューに入ってしまい、その後 get_subagent_result
+  // で結果を読んでも cancelNudge が空振りし、親が idle になった瞬間に古い完了通知が
+  // 降ってくる（#nudge-defer）。parentActive は親セッションの agent_start〜agent_settled
+  // だけを追跡する — サブエージェントは別 AgentSession で動くので、そのイベントがこの
+  // pi.on に届くことはない。
+  let parentActive = false;
+  const deferredNudges = new Map<string, () => void>();
+
+  /** 親が動かしているか。agent_start の遅延・コンパクション中を ctx.isIdle() で埋める。 */
+  function parentBusy(): boolean {
+    if (parentActive) return true;
+    const ctx = currentCtx;
+    return ctx && typeof ctx.isIdle === "function" ? !ctx.isIdle() : false;
+  }
 
   function scheduleNudge(key: string, send: () => void, delay = NUDGE_HOLD_MS) {
     cancelNudge(key);
     pendingNudges.set(key, setTimeout(() => {
       pendingNudges.delete(key);
+      if (parentBusy()) {
+        // 親ラン中は送信を保留する。get_subagent_result で cancelNudge されれば
+        // 通知は消え、されなければ agent_settled の flush で届く。
+        deferredNudges.set(key, send);
+        return;
+      }
       try { send(); } catch { /* ignore stale completion side-effect errors */ }
     }, delay));
   }
@@ -862,11 +925,24 @@ export default function (pi: ExtensionAPI) {
       clearTimeout(timer);
       pendingNudges.delete(key);
     }
+    // すでにホールド時間を過ぎて保留済みの通知も取り消す（未送信のうちに消す）。
+    deferredNudges.delete(key);
+  }
+
+  /** 親が idle になった瞬間に、保留していた通知を全て送る。 */
+  function flushDeferredNudges() {
+    const entries = [...deferredNudges.values()];
+    deferredNudges.clear();
+    for (const send of entries) {
+      try { send(); } catch { /* ignore stale completion side-effect errors */ }
+    }
   }
 
   // ---- Individual nudge helper (async join mode) ----
   function emitIndividualNudge(record: AgentRecord) {
     if (record.resultConsumed) return;  // re-check at send time
+    // 再開（resume）や steer で動き出したエージェントの古いターン終端通知は飛さない。
+    if (record.status === "running" || record.status === "queued") return;
 
     const notification = formatTaskNotification(record, undefined, showCost);
     const footer = record.outputFile ? `\nFull transcript available at: ${record.outputFile}` : '';
@@ -895,7 +971,9 @@ export default function (pi: ExtensionAPI) {
       const groupKey = `group:${records.map(r => r.id).join(",")}`;
       scheduleNudge(groupKey, () => {
         // Re-check at send time
-        const unconsumed = records.filter(r => !r.resultConsumed);
+        const unconsumed = records.filter(
+          (r) => !r.resultConsumed && r.status !== "running" && r.status !== "queued",
+        );
         if (unconsumed.length === 0) { widget.update(); return; }
 
         const notifications = unconsumed.map(r => formatTaskNotification(r, undefined, showCost)).join('\n\n');
@@ -1094,7 +1172,12 @@ export default function (pi: ExtensionAPI) {
     // built with `undefined` renders `↻3` where the Agent tool renders `↻3≤20`.
     // Like the tool's own, it is a prediction — editing the agent file mid-run
     // leaves the displayed ceiling stale.
-    const { state, callbacks } = createActivityTracker(resolveEffectiveMaxTurns(dispatch.type, options?.maxTurns));
+    const { state, callbacks } = createActivityTracker(resolveEffectiveMaxTurns(dispatch.type, options?.maxTurns), () => {
+      // Widget only: the fleet bar renders a fixed hint and reads none of the
+      // streamed activity, so repainting it per delta would be an O(roster)
+      // scan for nothing. Its own 80ms timer keeps the elapsed tick alive.
+      widget.update();
+    });
     // Repaints are left to the manager's `onStart` callback, which already starts
     // the widget/fleet timers for agents that enter this way.
     const id = manager.spawn(piRef, ctxRef, dispatch.type, prompt, { ...options, ...callbacks });
@@ -1272,6 +1355,9 @@ export default function (pi: ExtensionAPI) {
   // bound session_start, so a filtered-out activation never advertises (#142).
   pi.on("session_start", async (_event, ctx) => {
     currentCtx = ctx;
+    // 新しいセッションでは親は idle で始まる。前セッションの保留通知を持ち越さない。
+    parentActive = false;
+    deferredNudges.clear();
     if (ctx.hasUI) {
       widget.setUICtx(ctx.ui);
       fleet.setUICtx(ctx.ui as any);
@@ -1550,6 +1636,11 @@ export default function (pi: ExtensionAPI) {
     return { action: "handled" };
   });
 
+  // 親ランの活性状態を追跡し、ラン中の完了通知を保留する（#nudge-defer）。
+  // agent_settled（親が idle になった瞬間）で保留していた通知を全て送る。
+  pi.on("agent_start", () => { parentActive = true; });
+  pi.on("agent_settled", () => { parentActive = false; flushDeferredNudges(); });
+
   pi.on("session_before_switch", () => {
     manager.clearCompleted(true);
     scheduler.stop();
@@ -1579,6 +1670,8 @@ export default function (pi: ExtensionAPI) {
     manager.abortAll();
     for (const timer of pendingNudges.values()) clearTimeout(timer);
     pendingNudges.clear();
+    parentActive = false;
+    deferredNudges.clear();
     fleet.dispose();
     // Awaited: it emits `session_shutdown` into every retained child session so
     // extensions bound there can release what they armed in `session_start` (#242).
@@ -1790,6 +1883,9 @@ export default function (pi: ExtensionAPI) {
     opts: { outputTranscript: boolean; maxTurns?: number; toolCallId?: string },
   ): Promise<AgentRecord | undefined> {
     const id = existing.id;
+    // 再開前のターン終了通知は古い。保留中の完了 nudge があれば先に消す。ここで
+    // 消すことで Agent ツール経由と @handle mention 経由のどちらも同じようになる。
+    cancelNudge(id);
     const joinMode = defaultJoinMode;
     // Assigned unconditionally: the completion notification carries this as
     // `<tool-use-id>`, so a mention-resume (which passes none) has to CLEAR the
@@ -1808,8 +1904,14 @@ export default function (pi: ExtensionAPI) {
     // run starts. The resumed prompt lands as an ordinary user message at
     // this index, so it is written exactly once.
     const transcriptAnchor = existing.session?.messages.length ?? 0;
+    // A resumed run keeps the same AgentSession instance, so a loop streak
+    // accumulated before the pause would block its first call. The model is
+    // choosing afresh, not mid-loop — clear the guard so it starts clean.
+    if (existing.session) resetLoopGuard(existing.session);
 
-    const { state: bgState, callbacks: bgCallbacks } = createActivityTracker(opts.maxTurns);
+    const { state: bgState, callbacks: bgCallbacks } = createActivityTracker(opts.maxTurns, () => {
+      widget.update();
+    });
     // resumeAgent has no onSessionCreated — the session predates this run —
     // so seed it directly, or the widget shows no context % for the agent.
     bgState.session = existing.session;
@@ -1821,6 +1923,8 @@ export default function (pi: ExtensionAPI) {
     const record = await manager.resume(id, prompt, undefined, {
       isBackground: true,
       onToolActivity: bgCallbacks.onToolActivity,
+      onThinkingDelta: bgCallbacks.onThinkingDelta,
+      onTextDelta: bgCallbacks.onTextDelta,
       onAssistantUsage: bgCallbacks.onAssistantUsage,
       // Fires when the run actually starts — immediately, or on queue
       // drain. Wiring it here (rather than after resume() returns) means a
@@ -1935,6 +2039,8 @@ export default function (pi: ExtensionAPI) {
       setShowModel,
       setViewerMarkdown,
       setResultDisplay,
+      setLoopDetectionEnabled,
+      setAllowModelFallback,
     },
     (event, payload) => pi.events.emit(event, payload),
   );
@@ -2318,8 +2424,9 @@ Terse command-style prompts produce shallow, generic work.
         const chain = parseModelChain(resolvedConfig.modelInput);
         const resolved = resolveModel(chain[0] ?? resolvedConfig.modelInput, ctx.modelRegistry);
         if (typeof resolved === "string") {
-          if (resolvedConfig.modelFromParams) return textResult(resolved);
-          // config-specified: silent fallback to parent
+          // params.model と frontmatter 由来のどちらでも、指定モデルが解決不能なら
+          // 親モデルへ黙ってフォールバックせず明示エラーを返す（#2564 の素通り防止）。
+          return textResult(resolved);
         } else {
           model = resolved;
           // params.model 指定時も frontmatter 連鎖を重複排除して連結
@@ -2330,6 +2437,18 @@ Terse command-style prompts produce shallow, generic work.
           );
         }
       }
+
+      // allowModelFallback === false で frontmatter がモデルを固定しているなら、
+      // 別モデルへの明示指定を拒否する（spawn 経路のハードロック）。同一モデル
+      // なら guardModelLock は素通りするため、frontmatter 由来・親継承には無害。
+      const lockMsg = guardModelLock({
+        allowFallback: isAllowModelFallback(),
+        modelRegistry: ctx.modelRegistry,
+        frontmatterModel: customConfig?.model,
+        requestedModel: model,
+        agentLabel: customConfig?.displayName ?? subagentType,
+      });
+      if (lockMsg) return textResult(lockMsg);
 
       // Scope validation: the effective resolved model is checked against the
       // user's enabledModels list. Policy (hard error vs warn-and-proceed) lives
@@ -2631,7 +2750,9 @@ Terse command-style prompts produce shallow, generic work.
       }
       // Background execution — the only one: every spawn is detached.
       {
-        const { state: bgState, callbacks: bgCallbacks } = createActivityTracker(effectiveMaxTurns);
+        const { state: bgState, callbacks: bgCallbacks } = createActivityTracker(effectiveMaxTurns, () => {
+          widget.update();
+        });
 
         // Wrap onSessionCreated to wire output file streaming.
         // The callback lazily reads record.outputFile (set right after spawn)
@@ -2766,30 +2887,6 @@ Terse command-style prompts produce shallow, generic work.
    * background run.
    */
   const workflowTasks = new Map<string, WorkflowTask>();
-
-  /**
-   * Workflow runs as the fleet list wants them.
-   *
-   * Mapped here rather than handing `WorkflowTask` over the seam: the list is
-   * deliberately ignorant of the workflow engine, and a run's counters live in
-   * the progress log rather than on the record, so they are derived per call
-   * the same way the card derives them.
-   */
-  function fleetWorkflows(): FleetWorkflow[] {
-    // Cached counters only, no derivation: the fleet list calls this on a
-    // 200ms tick and reads the roster several times per update, so walking a
-    // run's progress log here would put O(log) work in the render loop.
-    return [...workflowTasks.values()].map(task => ({
-      id: task.id,
-      name: task.meta?.name ?? task.workflowName ?? task.id,
-      status: task.status,
-      doneCount: task.doneCount,
-      totalCount: task.agentCount,
-      startedAt: task.startTime,
-      ...(task.endTime !== undefined ? { completedAt: task.endTime } : {}),
-      tokens: task.totalTokens,
-    }));
-  }
 
   /**
    * Run a task to completion against the real manager, settling the record
@@ -3369,7 +3466,9 @@ Terse command-style prompts produce shallow, generic work.
       // Mark result as consumed — suppresses the completion notification
       if (record.status !== "running" && record.status !== "queued") {
         record.resultConsumed = true;
-        cancelNudge(params.agent_id);
+        // record.id（UUID）で取消す。params.agent_id は名前で指定されうるため、
+        // scheduleNudge が使ったキー（record.id）と一致させないと空振りする。
+        cancelNudge(record.id);
       }
 
       // Verbose: include full conversation
@@ -3417,6 +3516,9 @@ Terse command-style prompts produce shallow, generic work.
       {
         const todoKey = resolveNestedTodoKey(record);
         if (isAskUserWaiting(todoKey) && deliverAskUserAnswer(todoKey, params.message)) {
+          // 回答で再開される = 直前のターン終端は古い。settle との競合に備えて
+          // 保留中の完了通知があれば取り消す（stop ツールと同じ保険）。
+          cancelNudge(record.id);
           pi.events.emit("subagents:steered", { id: record.id, message: params.message });
           return textResult(
             `Steering message sent to agent ${record.id} as answer to its pending question. The agent is resuming work.`,
@@ -3427,11 +3529,15 @@ Terse command-style prompts produce shallow, generic work.
         // Session not ready yet — queue the steer for delivery once initialized
         if (!record.pendingSteers) record.pendingSteers = [];
         record.pendingSteers.push(params.message);
+        cancelNudge(record.id);
         pi.events.emit("subagents:steered", { id: record.id, message: params.message });
         return textResult(`Steering message queued for agent ${record.id}. It will be delivered once the session initializes.`);
       }
 
       try {
+        // await 中に自然 settle した正当な新しい完了通知を消さないため、
+        // await 前に stale nudge を取り消す（catch 経路でも残さない）。
+        cancelNudge(record.id);
         await steerAgent(record.session, params.message);
         pi.events.emit("subagents:steered", { id: record.id, message: params.message });
         const tokens = formatLifetimeTokens(record);
@@ -4086,6 +4192,8 @@ Write the file using the write tool. Only write the file, nothing else.`;
       showModel: isShowModelEnabled(),
       viewerMarkdown: getViewerMarkdown(),
       resultDisplay: getResultDisplay(),
+      loopDetectionEnabled: isLoopDetectionEnabled(),
+      allowModelFallback: isAllowModelFallback(),
     } satisfies SubagentsSettings;
   }
 
@@ -4175,6 +4283,15 @@ Write the file using the write tool. Only write the file, nothing else.`;
           label: "Scope models",
           description: "Validate subagent models against scoped models (/scoped-models)",
           currentValue: isScopeModelsEnabled() ? "on" : "off",
+          values: ["on", "off"],
+        },
+        {
+          id: "allowModelFallback",
+          label: "Allow agent switching model",
+          description:
+            "Let an agent's model be switched away from the one its frontmatter pins. "
+            + "Off makes a frontmatter model a hard lock — spawn/resume refuse a different model.",
+          currentValue: isAllowModelFallback() ? "on" : "off",
           values: ["on", "off"],
         },
         {
@@ -4372,6 +4489,15 @@ Write the file using the write tool. Only write the file, nothing else.`;
         const enabled = value === "on";
         setScopeModelsEnabled(enabled);
         notifyApplied(ctx, `Scope models ${enabled ? "enabled" : "disabled"}`);
+      } else if (id === "allowModelFallback") {
+        const enabled = value === "on";
+        setAllowModelFallback(enabled);
+        notifyApplied(
+          ctx,
+          enabled
+            ? "Agent model switching allowed"
+            : "Agent model switching off — a frontmatter model is now a hard lock",
+        );
       } else if (id === "strictAgentFiles") {
         const enabled = value === "on";
         strictAgentFiles = enabled;
@@ -4618,5 +4744,8 @@ Write the file using the write tool. Only write the file, nothing else.`;
     getCtx: () => currentCtx as unknown as ExtensionCommandContext | undefined,
   };
 
-  fleet.setWorkflowSource(fleetWorkflows, id => openWorkflowFromFleet(id, workflowMenuDeps));
+  // The selection lives on the widget now (it renders the rows), so the fleet
+  // list borrows the widget's roster and reports selection moves back to it —
+  // one list, painted once, above the editor.
+  fleet.setSelectionTarget(widget);
 }
