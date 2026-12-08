@@ -1,9 +1,9 @@
 /**
  * notification-full-result.test.ts — バックグラウンド完了通知の <result> は全文を含む。
  *
- * 仕様: 親セッションに届く完了通知（`<task-notification>`）の `<result>` は
- * 500 文字（個別通知）・300 文字（グループ通知）で切り詰めず、サブエージェントの
- * 出力全文をそのまま含める。親が `get_subagent_result` を呼ばなくても
+ * 仕様: 親セッションに届く完了通知（プレーンテキストのシステム通知）の
+ * Result: セクションは 500 文字（個別通知）・300 文字（グループ通知）で切り詰めず、
+ * サブエージェントの出力全文をそのまま含める。親が `get_subagent_result` を呼ばなくても
  * 通知だけで最終報告を全部読めることが目的。
  *
  * REAL 拡張（src/index.ts）を通す wiring テスト。runAgent のみモックし、
@@ -46,7 +46,7 @@ function ctx() {
 		ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
 		cwd: process.cwd(),
 		model: undefined,
-		modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
+		modelRegistry: { find: vi.fn((p: string, m: string) => ({ provider: p, id: m, name: m })), getAvailable: vi.fn(() => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }]), getAll: vi.fn(() => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }]) },
 		sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
 		getSystemPrompt: vi.fn(() => "parent"),
 	} as any;
@@ -93,7 +93,8 @@ async function waitForNotification(pi: any, predicate: (msg: any) => boolean, ti
 	}
 }
 
-const resultXmlOf = (content: string) => /<result>([\s\S]*)<\/result>/.exec(content)?.[1];
+/** Result: 以降の全文を返す（プレーンテキスト通知の本文）。 */
+const resultBodyOf = (content: string) => content.split("Result:\n").slice(1).join("Result:\n");
 
 describe("background completion notification carries the full result", () => {
 	afterEach(() => {
@@ -115,7 +116,7 @@ describe("background completion notification carries the full result", () => {
 		expect(content).toContain(LONG_RESULT_A);
 		expect(content).toContain("-TAIL-A-UNIQUE-98765");
 		expect(content).not.toContain("truncated");
-		expect(resultXmlOf(content)).toBe(LONG_RESULT_A);
+		expect(resultBodyOf(content)).toBe(LONG_RESULT_A);
 
 		// details.resultPreview は画面描画用に 500 文字で切り詰め（TUI 自衛の保証）。
 		const sent = vi
@@ -179,10 +180,10 @@ describe("background completion notification carries the full result", () => {
 
 		const content = await waitForNotification(pi, (m) => String(m.content).includes(id));
 
-		// <result> 内はエスケープ済み。生の <tag> は出ない。
-		expect(resultXmlOf(content)).toBe("a &amp; b &lt;tag&gt; c &gt; d");
-		expect(content).toContain("a &amp; b &lt;tag&gt; c &gt; d");
-		expect(content).not.toContain("<tag>");
+		// プレーンテキストになったのでエスケープは不要。生のテキストがそのまま届く。
+		expect(resultBodyOf(content)).toBe(SPECIAL_RESULT);
+		expect(content).toContain("a & b <tag> c > d");
+		expect(content).not.toContain("&amp;");
 
 		await lifecycle.get("session_shutdown")?.();
 	});

@@ -2,7 +2,7 @@
  * stop-suppresses-notification.test.ts — stop ツール経由の停止では遅延の完了通知を出さない。
  *
  * 現象: stop_subagent が同期的に「Stopped agent …」を返した後、settle 時に
- * 遅延の完了通知（`<status>Stopped</status> … tool_uses … No output.`）が
+ * 遅延の完了通知（`(Stopped) … tool uses … No output.`）が
  * 別途届く重複ノイズ。停止結果はツール応答で確定済みなので後の通知は不要。
  *
  * 仕様の区別:
@@ -52,7 +52,7 @@ function ctx() {
     ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
     cwd: process.cwd(),
     model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
+    modelRegistry: { find: vi.fn((p: string, m: string) => ({ provider: p, id: m, name: m })), getAvailable: vi.fn(() => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }]), getAll: vi.fn(() => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }]) },
     sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
     getSystemPrompt: vi.fn(() => "parent"),
   } as any;
