@@ -44,17 +44,17 @@ approach before you invest the time.
 Make sure the full check suite passes locally:
 
 ```bash
-npm run lint        # biome
-npm run typecheck   # tsc --noEmit
-npm run test        # vitest
-npm run build       # tsc
+bun run lint        # biome
+bun run typecheck   # tsc --noEmit
+bun run test        # bun test (Bun-native runner)
+bun run build       # tsc
 ```
 
-All four must pass. `npm run lint:fix` will auto-fix most style issues, and
-`npm run test:e2e` runs the end-to-end suite if your change touches that surface.
+All four must pass. `bun run lint:fix` will auto-fix most style issues, and
+`bun run test:e2e` runs the end-to-end suite if your change touches that surface.
 
-If your change touches a render path or the spawn path, `npm run bench` prints
-absolute timings and `npm run bench:ab -- master` compares them against master.
+If your change touches a render path or the spawn path, `bun run bench` prints
+absolute timings and `bun run bench:ab -- master` compares them against master.
 Neither is required to pass; both are opt-in, and neither runs in CI.
 
 Other guidelines:

@@ -35,18 +35,18 @@
     "nanoid": "^5.1.16"
   },
   "scripts": {
-    "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc",
-    "prepublishOnly": "npm run lint && npm run typecheck && npm run test && npm run build",
-    "test": "vitest run",
-    "test:watch": "vitest",
-    "test:e2e": "vitest run e2e --reporter=verbose",
-    "typecheck": "tsc --noEmit",
-    "lint": "biome check src/ test/",
-    "lint:fix": "biome check --fix src/ test/",
-    "check": "npm run lint && npm run typecheck && npm run test",
-    "test:coverage": "vitest run --coverage",
-    "bench": "vitest bench",
-    "bench:ab": "node test/perf/ab.mjs"
+    "build": "bun -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && bunx --bun tsc",
+    "prepublishOnly": "bun run lint && bun run typecheck && bun run test && bun run build",
+    "test": "bun test --parallel=1",
+    "test:watch": "bun test --watch --parallel=1",
+    "test:e2e": "bun test ./test/e2e --parallel=1",
+    "typecheck": "bunx --bun tsc --noEmit",
+    "lint": "bunx --bun biome check src/ test/",
+    "lint:fix": "bunx --bun biome check --fix src/ test/",
+    "check": "bun run lint && bun run typecheck && bun run test",
+    "test:coverage": "bun test --coverage --parallel=1",
+    "bench": "bunx vitest bench",
+    "bench:ab": "bun ./test/perf/ab.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.4.14",

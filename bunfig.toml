@@ -1,0 +1,15 @@
+# Bun configuration — https://bun.com/docs/runtime/bunfig
+#
+# The test runner is `bun test` (Bun-native, spawns no node.exe). The `from "vitest"`
+# imports across test/ are resolved by Bun's built-in vitest-compat layer, so the
+# test sources are unchanged.
+#
+# NOTE: sequential test execution is enforced via the `--parallel=1` CLI flag in
+# package.json scripts, NOT here — bunfig.toml has no `parallel` key yet (the CLI
+# flag is the only way to set it). Sequential matters because the default
+# (parallel = CPU core count) deadlocks on this suite: the print-mode /
+# nested-delegation e2e files boot REAL pi sessions that contend for the same
+# session dirs and faux-provider registry, and the run hangs at
+# test/perf/spawn-invariants.perf.test.ts until killed. With --parallel=1 the whole
+# suite completes in ~96s (2388 pass / 10 skip / 34 pre-existing fail — identical
+# failures under vitest, so none are caused by the Bun migration).

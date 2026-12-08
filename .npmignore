@@ -25,6 +25,8 @@ tests/
 *.test.ts
 *.spec.ts
 vitest.config.ts
+bunfig.toml
+bun.lock
 
 .pi
 .claude
