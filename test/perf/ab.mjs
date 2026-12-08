@@ -2,8 +2,8 @@
  * ab.mjs — run the benchmarks against the working tree AND against another git
  * ref, then print the difference.
  *
- *   npm run bench:ab -- master
- *   npm run bench:ab -- HEAD~1 --rounds 5 --filter viewer
+ *   bun run bench:ab -- master
+ *   bun run bench:ab -- HEAD~1 --rounds 5 --filter viewer
  *
  * This is the question `vitest bench --compare` cannot answer. `--compare` only
  * annotates a run with a stored baseline and never fails; more importantly the
@@ -42,7 +42,7 @@ const FIXTURES = join("test", "helpers", "perf-fixtures.ts");
 function usage(message) {
   if (message) console.error(`\n  ${message}`);
   console.error(`
-  Usage: npm run bench:ab -- <ref> [--rounds N] [--filter substring]
+  Usage: bun run bench:ab -- <ref> [--rounds N] [--filter substring]
 
     <ref>       git ref to compare the working tree against (e.g. master, HEAD~1)
     --rounds    how many alternating A/B rounds to run (default 3)
@@ -72,7 +72,7 @@ const git = (...args) => execFileSync("git", args, { cwd: REPO, encoding: "utf-8
 function runBench(cwd, filter, jsonPath) {
   const args = ["vitest", "bench", ...(filter ? [filter] : []), `--outputJson=${jsonPath}`];
   try {
-    execFileSync("npx", args, { cwd, stdio: "ignore" });
+    execFileSync("bunx", args, { cwd, stdio: "ignore" });
   } catch {
     // A failed task still writes the file for everything that did run; a missing
     // file means the whole run died, which the caller reports as "n/a".

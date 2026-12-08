@@ -24,17 +24,20 @@ import { runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
+import { buildLoopTerminationReport, consumeLoopTermination, installLoopGuard } from "./loop-guard.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { classifyRetryFailure, isAuthUnavailable, isFreeTierError, isUpstreamUnreachableError, isUsageLimitError, parseModelChain, parseRetryDelaySeconds } from "./model-fallback-chain.js";
 import { describeModel, resolveModel } from "./model-resolver.js";
-import { buildTodoNudgePrompt, createNestedTodoTool, getUnfinishedTodos, NESTED_TODO_TOOL_NAME, resolveNestedTodoKey } from "./nested-todos.js";
+import { buildTodoNudgePrompt, createNestedTodoTool, getUnfinishedTodos, NESTED_TODO_TOOL_NAME, peekNestedTodos, resolveNestedTodoKey } from "./nested-todos.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildProjectMemoryBlock } from "./project-memory.js";
 import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
+import { isLoopDetectionEnabled } from "./settings.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
+import { getThoughtLoopGuard, resetThoughtLoopGuard, THOUGHT_LOOP_KICK_PROMPT, ThoughtLoopExhaustedError } from "./thought-loop-guard.js";
 import { describeToolInput } from "./tool-input.js";
-import type { LiveProgress, ResultDisplayMode, SubagentType, ThinkingLevel } from "./types.js";
+import type { LiveProgress, NotificationDetails, ResultDisplayMode, SubagentType, ThinkingLevel } from "./types.js";
 import type { LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
 
@@ -422,6 +425,12 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
 /**
  * Try to find the right model for an agent type.
  * Priority: explicit option > config.model > parent model.
+ *
+ * `configModel` が指定されているのに解決できなかった場合は `parentModel` へは
+ * 逃げず `undefined` を返す。フロントマター `model:` はそのエージェントの意図
+ * （例: Explore の haiku）を表すため、解決不能なら親モデルで黙って走らせるの
+ * ではなく、呼び出し側（runAgent）にエラーとして扱わせる。`configModel` が無い
+ * 場合のみ親モデルへフォールバックする。
  */
 export function resolveDefaultModel(
   parentModel: Model<any> | undefined,
@@ -448,6 +457,8 @@ export function resolveDefaultModel(
       const found = registry.find(provider, modelId);
       if (found && isAvailable(provider, modelId)) return found;
     }
+    // configModel を解決できなかった — 親モデルへ逃げない（呼び出し側でエラー化）。
+    return undefined;
   }
 
   return parentModel;
@@ -490,6 +501,14 @@ export interface RunOptions {
   isolated?: boolean;
   inheritContext?: boolean;
   thinkingLevel?: ThinkingLevel;
+  /**
+   * Stream idle timeout (ms): how long the upstream may stay silent (no session
+   * events at all) while `session.prompt()` is awaited before the runner aborts
+   * the session and surfaces a retryable "response idle timeout" failure. Tool
+   * execution windows are excluded, so a long bash command or test run never
+   * trips it. `0` disables the guard; undefined falls back to the default.
+   */
+  streamIdleTimeoutMs?: number;
   /**
    * Reopen this pi session file rather than starting an empty conversation.
    * `createAgentSession` seeds itself from whatever its SessionManager holds,
@@ -541,6 +560,13 @@ export interface RunOptions {
   onToolActivity?: (activity: ToolActivity) => void;
   /** Called on streaming text deltas from the assistant response. */
   onTextDelta?: (delta: string, fullText: string) => void;
+  /**
+   * Called on streaming thinking deltas, before any visible text. Lets the
+   * widget/viewer show what the model is reasoning about during the silent
+   * window before the first text_delta (where the row would otherwise read a
+   * bare "thinking…").
+   */
+  onThinkingDelta?: (delta: string, fullText: string) => void;
   onSessionCreated?: (session: AgentSession) => void;
   /**
    * Called with the shared {@link LiveProgress} object on each relevant session
@@ -698,6 +724,31 @@ function finalTurnError(session: AgentSession, startIndex = 0): string | undefin
 }
 
 /**
+ * The failure text for a thinking loop that exhausted its KICK resend budget.
+ *
+ * Deliberately a FIXED string carrying only the repeated unit's LENGTH (never
+ * its text): `classifyRetryFailureFamily` classifies by substring match over the
+ * lowercased failure, so embedding the raw `unit` could let a unit that happens
+ * to read like a transport error ("connection reset", "socket hang up", …) get
+ * swallowed into a stream retry — the one thing a loop exhaustion must never do.
+ * The fixed message matches none of RETRYABLE_STREAM_ERRORS /
+ * TRANSIENT_RETRYABLE_ERRORS, so it classifies as `"none"` → no retry, no
+ * fallback, and the parent just sees the explicit “打ち切り” result.
+ *
+ * Both call shapes use it: `runAgent` parks it in `failure` (→ `result.failure`),
+ * `resumeAgent` throws it (→ rejects the promise).
+ */
+function thoughtLoopExhaustion(guard: ReturnType<typeof getThoughtLoopGuard>): string {
+  const text = new ThoughtLoopExhaustedError(guard?.takeExhaustedInfo()).message;
+  return text;
+}
+
+/** `thoughtLoopExhaustion` as a throwable `Error` (the `resumeAgent` reject path). */
+function thoughtLoopExhaustionError(guard: ReturnType<typeof getThoughtLoopGuard>): Error {
+  return new Error(thoughtLoopExhaustion(guard));
+}
+
+/**
  * Track an agent's CURRENT turn as {@link LiveProgress} — the content pi has
  * streamed but not yet committed to `session.messages` (which happens only at
  * `message_end`, then finalized at `turn_end`; verified against pi-agent-core's
@@ -765,6 +816,148 @@ export function createLiveProgressTracker(emit: (live: LiveProgress) => void) {
       }
     },
   };
+}
+
+/**
+ * Default stream idle timeout: how long the upstream may stay silent (no
+ * session events at all) while a prompt is awaited before the runner gives up
+ * on the turn. Overridable per-run via `RunOptions.streamIdleTimeoutMs` and
+ * globally via the `subagents-retry.streamIdleTimeoutMs` setting.
+ */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000;
+
+/**
+ * Detects a silently-hung upstream: a provider (e.g. sensenova) that holds the
+ * TCP connection open but streams neither chunks nor an error, which would
+ * otherwise hang the turn for tens of minutes with no retry.
+ *
+ * The guard is ARMED only while `session.prompt()` is in flight — that is the
+ * "waiting on the upstream" state. Any session event (`message_update` /
+ * `text_delta` / `thinking_delta` / `tool_execution_*` / `turn_end` …) proves
+ * the upstream is alive and RESETS the timer. While a tool executes
+ * (`tool_execution_start` → `tool_execution_end`) the timer is SUSPENDED, so a
+ * long bash command or test run never trips it — the model isn't expected to
+ * speak during a tool call.
+ *
+ * On expiry it aborts the session; the runner turns that into a
+ * `"response idle timeout after <ms>ms"` failure, which the manager classifies as
+ * a retryable stream failure (see RETRYABLE_STREAM_ERRORS) and auto-resends.
+ * NOTE: the wording is deliberately "response idle timeout", not "stream idle
+ * timeout" — the latter is already claimed by model-fallback-chain.ts's
+ * UPSTREAM_UNREACHABLE_PATTERNS (a fallback-classified upstream blip), and we
+ * must not hijack that contract for our own client-side silence guard.
+ */
+export class StreamIdleTimeoutGuard {
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private waitingOnPrompt = false;
+  private toolDepth = 0;
+  private fired = false;
+  /** A context compaction is in flight (compaction_start → compaction_end). */
+  private compactionWindow = false;
+
+  constructor(
+    /** The configured silence window in ms (exposed for the failure message). */
+    readonly timeoutMs: number,
+    private readonly onTimeout: () => void,
+  ) {}
+
+  /** Start (or restart) the idle window because a prompt is now in flight. */
+  arm(): void {
+    this.clearTimer();
+    this.fired = false;
+    // Reset the tool depth too: a prior abnormal end (abort / thrown prompt) can
+    // drop the matching `tool_execution_end`, leaving toolDepth stuck > 0. This
+    // object is reused across the run's prompt loop, so a stale depth would make
+    // startTimer's `toolDepth > 0` bail fire-open — the guard would never abort a
+    // genuinely silent upstream again. A fresh prompt starts from a clean slate.
+    this.toolDepth = 0;
+    this.compactionWindow = false;
+    this.waitingOnPrompt = true;
+    this.startTimer();
+  }
+
+  /** The prompt settled — stop watching until the next `arm()`. */
+  disarm(): void {
+    this.clearTimer();
+    this.waitingOnPrompt = false;
+  }
+
+  /** Any upstream event: the connection is alive, so restart the window. */
+  activity(): void {
+    if (!this.waitingOnPrompt) return;
+    this.clearTimer();
+    this.startTimer();
+  }
+
+  /** A tool started executing — suspend the timer for the tool's duration. */
+  toolStart(): void {
+    this.toolDepth++;
+    this.clearTimer();
+  }
+
+  /** A tool finished — resume the window (the model may go quiet again). */
+  toolEnd(): void {
+    if (this.toolDepth > 0) this.toolDepth--;
+    if (this.waitingOnPrompt && this.toolDepth === 0) this.startTimer();
+  }
+
+  /**
+   * A context compaction started — suspend the timer for its duration, exactly
+   * like a tool window. Compaction can run long (summarizing a large context)
+   * without any streaming event, and the model isn't expected to speak until it
+   * settles, so it must never trip the silence guard.
+   */
+  compactionStart(): void {
+    if (this.compactionWindow) return; // nested/repeated start — already suspended
+    this.compactionWindow = true;
+    this.toolStart();
+  }
+
+  /**
+   * A context compaction settled — resume the window. Fires on success, abort,
+   * or failure alike: any terminal `compaction_end` closes the window, so an
+   * aborted compaction can't leave the guard suspended forever.
+   */
+  compactionEnd(): void {
+    if (!this.compactionWindow) return;
+    this.compactionWindow = false;
+    this.toolEnd();
+  }
+
+  /** Whether the guard aborted the current prompt (read after it settles). */
+  didFire(): boolean {
+    return this.fired;
+  }
+
+  /** Tear down for good — the run is over, no more prompts are coming. */
+  dispose(): void {
+    this.clearTimer();
+    this.waitingOnPrompt = false;
+  }
+
+  private startTimer(): void {
+    if (this.timeoutMs <= 0) return; // 0 disables the guard
+    // Clear any already-pending timer first. Without this, a caller that starts
+    // a new window while one is live (toolEnd resuming after a tool, or a burst
+    // of activity()) would overwrite `this.timer` and leak the old handle — the
+    // orphaned timer still fires, aborting a healthy streaming turn.
+    this.clearTimer();
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      // A tool running means the model legitimately isn't streaming; don't
+      // fire into a tool window.
+      if (!this.waitingOnPrompt || this.toolDepth > 0) return;
+      this.fired = true;
+      this.onTimeout();
+    }, this.timeoutMs);
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== undefined) {
+      clearTimeout(this.timer);
+      this.timer = undefined;
+    }
+  }
 }
 
 /**
@@ -1062,6 +1255,14 @@ export async function runAgent(
   const model = options.model ?? resolveDefaultModel(
     ctx.model, ctx.modelRegistry, agentConfig?.model,
   );
+  // フロントマター／設定でモデルが指定されていたのに解決できなかった場合、
+  // 親モデルで黙って走らせず明示的に失敗させる（Explore 等の意図を守る）。
+  if (model === undefined && (configChain.length > 0 || agentConfig?.model !== undefined)) {
+    throw new Error(
+      `Agent "${type}" specifies model "${agentConfig?.model}" but it could not be resolved ` +
+      `against the model registry. Refusing to start on the parent model.`,
+    );
+  }
   const pendingFallbacks: string[] = [...(options.modelFallbacks ?? []), ...configChain.slice(1)];
   // フォールバック発動のたびに1行ずつ残す透過性メモ（モデル X→Y の切替記録）。
   const modelSwitchNotes: string[] = [];
@@ -1131,7 +1332,10 @@ export async function runAgent(
           const record = askUserRuntime.manager.getRecord?.(askUserRuntime.parentAgentId);
           const agentLabel = record?.handle ?? record?.alias ?? record?.type ?? askUserRuntime.parentAgentId;
           const agentId = record?.id ?? askUserRuntime.parentAgentId;
-          options.pi.sendMessage({
+          // Carry `details.id` so the `context` hook can name the agent as the
+          // `agent_id` of the synthetic `get_subagent_result` call it folds this
+          // notification into, instead of hashing the body into an `anon-…` id.
+          options.pi.sendMessage<NotificationDetails>({
             customType: "subagent-notification",
             content:
               `[質問 / Confirmation Required]\n` +
@@ -1139,6 +1343,16 @@ export async function runAgent(
               `回答を送るには steer_subagent ツールを使用してください：\n` +
               `steer_subagent(agent_id: "${agentId}", message: "回答内容")`,
             display: true,
+            details: {
+              id: agentId,
+              description: agentLabel,
+              status: "waiting for answer",
+              toolUses: 0,
+              turnCount: 0,
+              totalTokens: 0,
+              durationMs: 0,
+              resultPreview: question,
+            },
           }, { deliverAs: "steer", triggerTurn: true });
         },
       })]
@@ -1346,6 +1560,14 @@ export async function runAgent(
       readmitToolNames,
     });
   }
+  // ループ検知: installExtensionToolScope の外側に置き、その beforeToolCall（inScope
+  // チェック）に先に委譲する。prior が block した呼び出しは数えない（スコープ外
+  // 拒否をループと誤認しないため）。`extensions: false` でも効くようこの位置に置く。
+  installLoopGuard(session, isLoopDetectionEnabled());
+  // 思考ループ検知: `thinking_delta` が同じフレーズを 4 回反復したら abort して
+  // "KISS…進めなさい" を再送する。loop-guard（ツール呼び出し用）と責務を分離した
+  // 別ガード。無効時（loopDetectionEnabled: false）は null になり、以降の observe は何もしない。
+  const thoughtLoopGuard = getThoughtLoopGuard(session, isLoopDetectionEnabled());
 
   options.onSessionCreated?.(session);
 
@@ -1358,13 +1580,30 @@ export async function runAgent(
   let aborted = false;
 
   let currentMessageText = "";
+  // Running total of this message's thinking, for onThinkingDelta. Reset with
+  // the text on message_start so each assistant message's reasoning starts clean.
+  let currentThinkingText = "";
   // Uncommitted current-turn progress (turn-1 streaming window), parked on the
   // caller's record via onLiveProgress so pollers see it before message_end.
   const liveTracker = options.onLiveProgress
     ? createLiveProgressTracker(options.onLiveProgress)
     : undefined;
+  // Stream idle timeout: aborts a silently-hung upstream (see the class doc).
+  // Armed around each `session.prompt()`; fed every session event below.
+  const idleGuard = new StreamIdleTimeoutGuard(
+    options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    () => session.abort(),
+  );
   const unsubTurns = session.subscribe((event: AgentSessionEvent) => {
     liveTracker?.handle(event);
+    // Any event proves the upstream is alive; tool windows suspend the timer.
+    idleGuard.activity();
+    if (event.type === "tool_execution_start") idleGuard.toolStart();
+    if (event.type === "tool_execution_end") idleGuard.toolEnd();
+    // コンパクション中は模型が沈黙してよい（ツール窓と同じ扱い）。成功・中断・
+    // 失敗いずれの compaction_end でも窓を閉じる（放置するとガードが沈黙する）。
+    if (event.type === "compaction_start") idleGuard.compactionStart();
+    if (event.type === "compaction_end") idleGuard.compactionEnd();
     if (event.type === "turn_end") {
       turnCount++;
       options.onTurnEnd?.(turnCount);
@@ -1378,8 +1617,25 @@ export async function runAgent(
         }
       }
     }
-    if (event.type === "message_start") {
+    if (event.type === "message_start" && event.message.role === "assistant") {
       currentMessageText = "";
+      currentThinkingText = "";
+      // 新しい assistant メッセージが始まった＝思考バッファも白紙に戻す。
+      // キック再送で始まったターンがここで scan を re-arm する。role を絞るのは、
+      // toolResult 等でも message_start が飛んできて buffer を誤って消すのを防ぐ
+      // （途中でツール結果が割り込んでも思考の反復は取り続けたい）。
+      thoughtLoopGuard?.resetTurn();
+    }
+    if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_delta") {
+      currentThinkingText += event.assistantMessageEvent.delta;
+      options.onThinkingDelta?.(event.assistantMessageEvent.delta, currentThinkingText);
+      // 同じフレーズの 4 回反復を検知したら abort（fire-and-forget）。
+      // observe が内部で latch するので後続 delta で再発火しない。実際の再送は
+      // 下の consumeFired() で abort が throw するか resolve するか確定してから決める。
+      if (thoughtLoopGuard?.observe(event.assistantMessageEvent.delta) !== undefined) {
+        // .catch で reject 漏洩を防ぐ（abort が非同期で失敗しても unhandled にしない）。
+        void session.abort().catch(() => {});
+      }
     }
     if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
       currentMessageText += event.assistantMessageEvent.delta;
@@ -1450,13 +1706,79 @@ export async function runAgent(
       ? resolveNestedTodoKey(nestedRecordForKey)
       : options.nestedRuntime.parentAgentId
     : undefined;
+  // ループ強制終了（loop-guard が abort した）場合の親向け報告文。プロンプトループ
+  // を抜けた後に result の responseText/failure に載せて親へ返す。
+  let loopTerminationReport: string | undefined;
   try {
     for (;;) {
       try {
-        await session.prompt(promptToSend);
+        // Arm the stream idle guard for the duration of this prompt: if the
+        // upstream goes silent (no events at all) it aborts the session, and
+        // the `idleGuard.didFire()` check below surfaces a retryable failure.
+        idleGuard.arm();
+        try {
+          await session.prompt(promptToSend);
+        } finally {
+          idleGuard.disarm();
+        }
         failure = finalTurnError(session, startLen);
         lastThrown = undefined;
+        // 思考ループ検知（abort が resolve した経路）：catch 側と同様、ここでも一度だけ
+        // 叩く。どちらの経路で abort が着地しても、思考ループなら再送か打ち切りに回る。
+        // ここで発火していたら finalTurnError の結果は破棄する（ループで終わったターン
+        // のエラー文言を「失敗」として扱わない）。
+        const thoughtResolved = thoughtLoopGuard?.consumeFired() ?? "none";
+        if (thoughtResolved === "resend") {
+          // 中断後の再送はしない（ユーザーが止めたのに KICK を送っては暴走）。
+          if (aborted || options.signal?.aborted === true) break;
+          failure = undefined;
+          promptToSend = THOUGHT_LOOP_KICK_PROMPT;
+          continue;
+        }
+        if (thoughtResolved === "exhausted") {
+          failure = thoughtLoopExhaustion(thoughtLoopGuard);
+          lastThrown = undefined;
+          break;
+        }
       } catch (err) {
+        // ツールループ強制終了を先にチェックする：loop-guard が abort した直後に
+        // 思考ループガードも latch していた場合、強制終了済みセッションへ KICK を
+        // 送っては暴走する。terminate 報告が最優先。
+        const termInfoFirst = consumeLoopTermination(session);
+        if (termInfoFirst !== undefined) {
+          loopTerminationReport = buildLoopTerminationReport(session, type, termInfoFirst, nestedTodoKey !== undefined ? peekNestedTodos(nestedTodoKey) : []);
+          failure = loopTerminationReport;
+          lastThrown = undefined;
+          break;
+        }
+        // 思考ループ検知：guard が abort した場合は投げず、再送か打ち切りへ回す。
+        // consumeFired() は one-shot なので catch 内（この位置）だけで一度だけ叩く。
+        // idleGuard.didFire() よりも優先される（思考ループで abort した直後は
+        // didFire() は false のはずだが、念のため優先）。
+        const thought = thoughtLoopGuard?.consumeFired() ?? "none";
+        if (thought === "resend") {
+          // 中断後の再送はしない。
+          if (aborted || options.signal?.aborted === true) break;
+          promptToSend = THOUGHT_LOOP_KICK_PROMPT;
+          continue;
+        }
+        if (thought === "exhausted") {
+          // 上限到達：これ以上の再送は暴走。明示エラーとして打ち切り、lastThrown を
+          // undefined にして上流の通信断リトライに誤って渡さない。
+          failure = thoughtLoopExhaustion(thoughtLoopGuard);
+          lastThrown = undefined;
+          break;
+        }
+        // ループ強制終了: loop-guard が abort した場合は投げず、報告文を failure に
+        // 載せてループを抜ける（再送・フォールバックには絶対に回さない）。上で既に
+        // チェック済みだが、abort が着地する順序で届く可能性を拾うため再度取る。
+        const termInfo = consumeLoopTermination(session);
+        if (termInfo !== undefined) {
+          loopTerminationReport = buildLoopTerminationReport(session, type, termInfo, nestedTodoKey !== undefined ? peekNestedTodos(nestedTodoKey) : []);
+          failure = loopTerminationReport;
+          lastThrown = undefined;
+          break;
+        }
         // throw されたエラーが使用制限でも retry-delay でもなければ従来通り
         // そのまま上へ（manager の .catch が stream リトライ可否を判定する）。
         // 即 rethrow の意味は変えない — retry-delay 付きだけ failure として
@@ -1467,12 +1789,32 @@ export async function runAgent(
         // （下の FREE_TIER 分岐）を先に消費してからフォールバックへ降りるため、
         // ここでの throw はフォールバック連鎖をすり抜けることになる。
         const message = err instanceof Error ? err.message : String(err);
-        if (parseRetryDelaySeconds(message) === undefined
+        // 自前のストリーム無通信アイドルタイムアウト（idleGuard）が abort した
+        // 場合は、この "aborted" を握りつぶして下の didFire() 分岐で retryable な
+        // "response idle timeout" 失敗へ差し替える。ここで即 rethrow すると差し替え
+        // に到達できず、無言でハングした上流をリトライできなくなる。
+        if (!idleGuard.didFire()
+          && parseRetryDelaySeconds(message) === undefined
           && !isUsageLimitError(message)
           && !isUpstreamUnreachableError(message)
           && !isFreeTierError(message)) throw err;
         failure = message;
         lastThrown = err;
+      }
+      // A silently-hung upstream: the idle guard aborted the session. Surface
+      // it as a retryable stream failure (RETRYABLE_STREAM_ERRORS) so the
+      // manager's retryStreamFailure auto-resends, instead of hanging forever
+      // with no error and no retry. Checked before the abort gate below — the
+      // guard's abort is ours, not the user's, so it must still retry.
+      // lastThrown に Error を積むのが重要: runAgent は `failure && lastThrown`
+      // が揃ったときだけ throw して manager の .catch 経路へ渡す。lastThrown を
+      // undefined のままにすると result.failure に乗って resolve し、stream
+      // リトライ（throw 経由）が発火しなくなる。
+      // MED: only override a real failure. If the turn already produced a
+      // failure (or succeeded), don't clobber it with an idle-timeout label.
+      if (idleGuard.didFire() && failure !== undefined) {
+        failure = `response idle timeout after ${idleGuard.timeoutMs}ms`;
+        lastThrown = new Error(failure);
       }
 
       // ask_user 質問待機ゲート（structured 再送・ToDo リマインドより前に置く）。
@@ -1564,7 +1906,7 @@ export async function runAgent(
       const usageLike = retryClass === "fallback" || ownExhausted;
       // ターンを1回以上完了 or tool 実行済みなら「作業あり」とみなす。
       // auth枯渇は作業がなく失うものがないため hasPriorWork なしでも同一継続を1回だけ許可する。
-      const hasPriorWork = toolUsed || turnCount >= 1;
+      const _hasPriorWork = toolUsed || turnCount >= 1;
       // retry-delay 付きは自前リトライ側で回数管理済みのためここでは扱わない
       // （短は上で再送し、使い切ったら下のフォールバックへ。長はフォールバック直行）。
       // retry-delay 付き auth（実測形 Server requested 21555s ... auth_unavailable）は同一モデル継続を通さずフォールバック直行する。
@@ -1622,6 +1964,7 @@ export async function runAgent(
     unsubTurns();
     collector.unsubscribe();
     cleanupAbort();
+    idleGuard.dispose();
     // 質問待機が残ったまま抜けた経路の掃除（soft limit 到達・中断でゲートを
     // 飛ばした等）。待機 Promise は reject され、エントリも消える。
     if (nestedTodoKey !== undefined && isAskUserWaiting(nestedTodoKey)) {
@@ -1632,9 +1975,22 @@ export async function runAgent(
   // own-retry待機中のabortは failure/lastThrown を残したまま抜けるが成功扱いにせず投げもしない。
   if (failure !== undefined && lastThrown !== undefined && !aborted && options.signal?.aborted !== true) throw lastThrown;
 
+  // ループ強制終了が prompt を throw でなく正常解決（aborted stopReason）で終わらせた
+  // 経路: ここで初めて検知する。報告文を組み立て、responseText/failure に載せる。
+  if (loopTerminationReport === undefined) {
+    const termInfo = consumeLoopTermination(session);
+    if (termInfo !== undefined) {
+      loopTerminationReport = buildLoopTerminationReport(session, type, termInfo, nestedTodoKey !== undefined ? peekNestedTodos(nestedTodoKey) : []);
+      failure = loopTerminationReport;
+    }
+  }
+
   const baseText = collector.getText().trim() || getLastAssistantText(session, startLen);
   const transparencyNotes = [...modelSwitchNotes, ...todoNudgeNotes];
-  const responseText = transparencyNotes.length > 0
+  // ループ強制終了時は報告文をそのまま親への応答本文にする（進捗を伝えるため）。
+  const responseText = loopTerminationReport !== undefined
+    ? loopTerminationReport
+    : transparencyNotes.length > 0
     ? (baseText ? `${baseText}\n\n${transparencyNotes.join("\n")}` : transparencyNotes.join("\n"))
     : baseText;
   // A child asked for structured output that never gave any has failed, however
@@ -1667,11 +2023,20 @@ export async function resumeAgent(
   prompt: string,
   options: {
     onToolActivity?: (activity: ToolActivity) => void;
+    /** See RunOptions.onThinkingDelta — streaming thinking of this resume's turn. */
+    onThinkingDelta?: (delta: string, fullText: string) => void;
+    /** See RunOptions.onTextDelta — streaming text of this resume's turn. */
+    onTextDelta?: (delta: string, fullText: string) => void;
     onAssistantUsage?: (usage: LifetimeUsage) => void;
     onCompaction?: (info: { reason: "manual" | "threshold" | "overflow"; tokensBefore: number }) => void;
     /** See RunOptions.onLiveProgress — uncommitted progress of this resume's turn. */
     onLiveProgress?: (live: LiveProgress) => void;
     signal?: AbortSignal;
+    /**
+     * Stream idle timeout (ms): abort a silently-hung upstream during a
+     * resumed turn, same as `runAgent`. Tool windows are excluded. `0` disables.
+     */
+    streamIdleTimeoutMs?: number;
   } = {},
 ): Promise<{ text: string; failure?: string }> {
   // Boundary for the history fallback: the session already holds prior turns,
@@ -1688,11 +2053,71 @@ export async function resumeAgent(
     ? createLiveProgressTracker(options.onLiveProgress)
     : undefined;
 
-  const unsubEvents = (options.onToolActivity || options.onAssistantUsage || options.onCompaction || liveTracker)
+  // Stream idle timeout guard for the resumed turn (see StreamIdleTimeoutGuard).
+  // The subscription below feeds it every session event; tool windows suspend it.
+  const idleGuard = new StreamIdleTimeoutGuard(
+    options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS,
+    () => session.abort(),
+  );
+  // Running total of the resumed turn's thinking, for onThinkingDelta — same
+  // accumulator shape as runAgent, so each assistant message starts clean.
+  let currentThinkingText = "";
+  // Running total of the resumed turn's visible text, for onTextDelta — lets a
+  // tracker flip from the reasoning tail to the answer line mid-message.
+  let currentMessageText = "";
+  // 思考ループ検知（resume 経路）：runAgent と同じく `thinking_delta` を監視し、
+  // 同じフレーズの 4 回反復で abort → "KISS…進めなさい" 再送する。ガードは
+  // セッション跨ぎ（WeakMap）で再利用し、再送バジェットを引き继く。pause 前の
+  // バッファが残っているため白紙に戻してから始める。
+  const thoughtLoopGuard = getThoughtLoopGuard(session, isLoopDetectionEnabled());
+  resetThoughtLoopGuard(session);
+  let promptToSend = prompt;
+  // runAgent と対称：ユーザー abort（signal・stop）後は KICK を再送しない。
+  let aborted = false;
+
+  // Subscribe whenever any consumer needs events — including the idle guard,
+  // which must see activity to know the upstream is alive. Without this, a
+  // resume with none of the optional callbacks would starve the guard and
+  // misfire mid-stream.
+  const needsEvents = options.onToolActivity || options.onThinkingDelta || options.onTextDelta || options.onAssistantUsage
+    || options.onCompaction || liveTracker || idleGuard.timeoutMs > 0 || (thoughtLoopGuard?.isEnabled() ?? false);
+  const unsubEvents = needsEvents
     ? session.subscribe((event: AgentSessionEvent) => {
         liveTracker?.handle(event);
-        if (event.type === "tool_execution_start") options.onToolActivity?.({ type: "start", toolName: event.toolName });
-        if (event.type === "tool_execution_end") options.onToolActivity?.({ type: "end", toolName: event.toolName });
+        // Feed the idle guard: any event proves the upstream is alive; tool
+        // windows suspend its timer.
+        idleGuard.activity();
+        if (event.type === "message_start" && event.message.role === "assistant") {
+          currentThinkingText = "";
+          currentMessageText = "";
+          thoughtLoopGuard?.resetTurn();
+        }
+        if (event.type === "message_update" && event.assistantMessageEvent.type === "thinking_delta") {
+          currentThinkingText += event.assistantMessageEvent.delta;
+          options.onThinkingDelta?.(event.assistantMessageEvent.delta, currentThinkingText);
+          // 同じフレーズの 4 回反復で abort（fire-and-forget）。発火は latch される
+          // ので後続 delta で再発火しない。実際の再送は prompt() が着地した後
+          // consumeFired() で判断する。
+          if (thoughtLoopGuard?.observe(event.assistantMessageEvent.delta) !== undefined) {
+            // .catch で reject 漏洩を防ぐ。
+            void session.abort().catch(() => {});
+          }
+        }
+        if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+          currentMessageText += event.assistantMessageEvent.delta;
+          options.onTextDelta?.(event.assistantMessageEvent.delta, currentMessageText);
+        }
+        if (event.type === "tool_execution_start") {
+          idleGuard.toolStart();
+          options.onToolActivity?.({ type: "start", toolName: event.toolName });
+        }
+        if (event.type === "tool_execution_end") {
+          idleGuard.toolEnd();
+          options.onToolActivity?.({ type: "end", toolName: event.toolName });
+        }
+        // コンパクション中も模型は沈黙してよい（runAgent と同じ保護）。
+        if (event.type === "compaction_start") idleGuard.compactionStart();
+        if (event.type === "compaction_end") idleGuard.compactionEnd();
         if (event.type === "message_end" && event.message.role === "assistant") {
           const u = (event.message as any).usage;
           if (u) options.onAssistantUsage?.({
@@ -1710,11 +2135,55 @@ export async function resumeAgent(
     : () => {};
 
   try {
-    await session.prompt(prompt);
+    // 思考ループ検知：ガードは上で取得済み（WeakMap・セッション跨ぎ再利用）。for(;;)
+    // ループで再送を回す。resetThoughtLoopGuard は既に呼んだのでここでは不要。
+    for (;;) {
+      try {
+        idleGuard.arm();
+        try {
+          await session.prompt(promptToSend);
+        } finally {
+          idleGuard.disarm();
+        }
+      } catch (err) {
+        // 思考ループ検知：guard が abort した場合。catch 入口で拾い、
+        // idle タイムアウト（下）に吸い込まれないようにする。
+        const thought = thoughtLoopGuard?.consumeFired() ?? "none";
+        if (thought === "resend") {
+          // 中断後の再送はしない（ユーザーが止めたのに KICK を送ると暴走する）。
+          if (aborted || options.signal?.aborted === true) throw err;
+          promptToSend = THOUGHT_LOOP_KICK_PROMPT;
+          continue;
+        }
+        if (thought === "exhausted") {
+          throw thoughtLoopExhaustionError(thoughtLoopGuard);
+        }
+        // Surface our own silence-guard abort as a retryable stream failure. Without
+        // this the raw "aborted" would classify as "none" and the manager would stop
+        // retrying a resumed turn that merely hung upstream.
+        if (idleGuard.didFire()) {
+          throw new Error(`response idle timeout after ${idleGuard.timeoutMs}ms`);
+        }
+        throw err;
+      }
+      // 思考ループ検知（abort が resolve した経路）：catch 側と同様に拾う。
+      const thoughtResolved = thoughtLoopGuard?.consumeFired() ?? "none";
+      if (thoughtResolved === "resend") {
+        // 中断後の再送はしない。
+        if (aborted || options.signal?.aborted === true) break;
+        promptToSend = THOUGHT_LOOP_KICK_PROMPT;
+        continue;
+      }
+      if (thoughtResolved === "exhausted") {
+        throw thoughtLoopExhaustionError(thoughtLoopGuard);
+      }
+      break; // 成功
+    }
   } finally {
     collector.unsubscribe();
     unsubEvents();
     cleanupAbort();
+    idleGuard.dispose();
   }
 
   return {

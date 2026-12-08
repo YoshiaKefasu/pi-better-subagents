@@ -766,7 +766,35 @@ async function main() {
   flushProgress();
   port.postMessage({
     type: "complete",
-    resultJson: value === undefined ? undefined : JSON.stringify(value),
+    // A script can hand back a captured \`.stack\` as its value (or inside it),
+    // so the returned JSON gets the same line realignment as a thrown error —
+    // otherwise \`return new Error(...).stack\` reports Bun's off-by-one lines.
+    // The regex only touches \`workflow.js:<n>\` frame tokens, so ordinary
+    // string values that merely contain that substring are unaffected.
+    resultJson: value === undefined ? undefined : realignStack(JSON.stringify(value)),
+  });
+}
+
+/**
+ * Undo Bun's ignored \`lineOffset\` on the top-level script's stack frames.
+ *
+ * The top-level body is compiled as \`(async () => {" + PRELUDE + "\\n<body>\\n})()\` with
+ * \`lineOffset: -1\`, so under Node the wrapper's single line above the body is
+ * subtracted and a throw on the author's line N reports \`workflow.js:N\`. Bun's
+ * \`node:vm\` ignores \`lineOffset\`, so that same throw reports \`N + 1\` — every
+ * frame in \`workflow.js\` is one line too high. Rewrite the stack to subtract
+ * the wrapper's one line, so the error still points at the line the author
+ * wrote. Both the top-level \`workflow.js\` and nested \`workflow:<name>.js\`
+ * frames shift (they're compiled with the same off-by-one), while the worker's
+ * own \`blob:\` frames are left alone. Guarded on \`typeof Bun !== "undefined"\`
+ * so a future Node host doesn't double-subtract what its \`lineOffset\` already
+ * handled.
+ */
+function realignStack(stack) {
+  if (typeof Bun === "undefined") return stack;
+  return stack.replace(/(workflow(?::[^:]+)?\\.js:)(\\d+)/g, function (match, prefix, line) {
+    const n = parseInt(line, 10);
+    return n > 1 ? prefix + (n - 1) : match;
   });
 }
 
@@ -775,7 +803,7 @@ main().catch(function (error) {
   port.postMessage({
     type: "error",
     message: error && error.message ? String(error.message) : String(error),
-    stack: error && error.stack ? String(error.stack) : undefined,
+    stack: error && error.stack ? realignStack(String(error.stack)) : undefined,
   });
 });
 `;

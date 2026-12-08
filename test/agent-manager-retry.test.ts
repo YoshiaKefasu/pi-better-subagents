@@ -464,6 +464,114 @@ describe("AgentManager — stream retry", () => {
     }));
   });
 
+  // Regression: 既定では streamIdleTimeoutMs と maxElapsedMs が同じ 180_000。
+  // 無通信タイムアウトが 1 回で時間予算を使い切ると、elapsedExceeded() が 2 回目の
+  // 再送前に break してしまい「沈黙した上流が 1 回も再送されない」。無通信タイム
+  // Regression: 既定では streamIdleTimeoutMs と maxElapsedMs が同じ 180_000。
+  // 無通信タイムアウトが 1 回で時間予算を使い切ると、elapsedExceeded() が 2 回目の
+  // 再送前に break してしまい「沈黙した上流が 1 回も再送されない」。無通信タイム
+  // アウトの直後の 1 回は時間予算を超えていても再送すること（最低 2 試行）。
+  // baseDelayMs: 0 の高速ループだと実時間が全く経たず Date.now() が進まないため、
+  // Date.now() をモックして「突入時に時間予算を既に使い切った」実機状態を決定的に
+  // 再現する（実機では 180s の無通信タイムアウト自体が予算を消費する）。
+  it("retries an idle timeout at least once even when it exhausts maxElapsedMs", async () => {
+    projectDir = configureRetry({
+      enabled: true,
+      maxAttempts: 5,
+      baseDelayMs: 0,
+      maxElapsedMs: 180_000,
+      streamIdleTimeoutMs: 180_000,
+    });
+    const session = mockSession();
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, options: any) => {
+      options.onSessionCreated?.(session);
+      return {
+        responseText: "",
+        session,
+        aborted: true,
+        steered: false,
+        failure: "response idle timeout after 180000ms",
+      };
+    });
+    vi.mocked(resumeAgent).mockResolvedValue({ text: "recovered" });
+
+    // 突入時点で時間予算を使い切らせる: retryStreamFailure が startedAt を記録した
+    // 後に時計を 180_000ms 先へ進める。baseDelayMs: 0 でも elapsedExceeded() が
+    // 確実に true になる（実機の「無通信タイムアウトで予算消費」を再現）。
+    const realNow = Date.now;
+    let nowCalls = 0;
+    const base = realNow();
+    vi.spyOn(Date, "now").mockImplementation(() => {
+      nowCalls++;
+      // 1 回目（startedAt 記録）は実時刻、それ以降は予算超過の時刻を返す。
+      return nowCalls === 1 ? base : base + 180_001;
+    });
+
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, { cwd: projectDir } as any, "general-purpose", "continue", {
+      description: "idle timeout retry",
+    });
+    await manager.getRecord(id)!.promise;
+    vi.mocked(Date.now).mockRestore?.();
+    (Date as any).now = realNow;
+
+    // 時間予算（180s）を使い切っていても、無通信タイムアウトの最低 2 試行保証で
+    // 再送が 1 回は走り、成功すれば completed になる。
+    expect(resumeAgent).toHaveBeenCalledTimes(1);
+    expect(manager.getRecord(id)).toEqual(expect.objectContaining({
+      status: "completed",
+      result: "recovered",
+    }));
+  });
+
+  // 無通信タイムアウトの最低保証は「1 回だけ」。再送もまた無通信タイムアウトで
+  // 失敗した場合は、以降は通常どおり時間予算で打ち切る（無限再送にならない）。
+  it("does not retry an idle timeout more than the one guaranteed attempt past the budget", async () => {
+    projectDir = configureRetry({
+      enabled: true,
+      maxAttempts: 5,
+      baseDelayMs: 0,
+      maxElapsedMs: 180_000,
+      streamIdleTimeoutMs: 180_000,
+    });
+    const session = mockSession();
+    vi.mocked(runAgent).mockImplementation(async (_ctx, _type, _prompt, options: any) => {
+      options.onSessionCreated?.(session);
+      return {
+        responseText: "",
+        session,
+        aborted: true,
+        steered: false,
+        failure: "response idle timeout after 180000ms",
+      };
+    });
+    vi.mocked(resumeAgent).mockRejectedValue(new Error("response idle timeout after 180000ms"));
+
+    const realNow = Date.now;
+    let nowCalls = 0;
+    const base = realNow();
+    // 呼ぶたびに 180_001ms 以上ずつ進む: startedAt をどんなタイミングで取得しても
+    // 次の elapsedExceeded() が必ず予算超過を返すようにする。
+    vi.spyOn(Date, "now").mockImplementation(() => {
+      nowCalls++;
+      return base + nowCalls * 180_001;
+    });
+
+    manager = new AgentManager();
+    const id = manager.spawn(mockPi, { cwd: projectDir } as any, "general-purpose", "continue", {
+      description: "idle timeout keeps failing",
+    });
+    await manager.getRecord(id)!.promise;
+    vi.mocked(Date.now).mockRestore?.();
+    (Date as any).now = realNow;
+
+    // 2 試行目（保証された再送 1 回）も無通信タイムアウトで失敗 → 時間予算で打ち切り。
+    expect(resumeAgent).toHaveBeenCalledTimes(1);
+    expect(manager.getRecord(id)).toEqual(expect.objectContaining({
+      status: "error",
+    }));
+  });
+
   it("stops retrying when the failure changes to usage-limit", async () => {
     projectDir = configureRetry({
       enabled: true,

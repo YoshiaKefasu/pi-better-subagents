@@ -267,6 +267,44 @@ export interface SubagentsSettings {
   viewerMarkdown?: ViewerMarkdownMode;
   /** Whether tool-result blocks are shown in the conversation viewer. Defaults to `full`. */
   resultDisplay?: ResultDisplayMode;
+  /**
+   * Master switch for the loop guard. Defaults to `true`.
+   *
+   * When on, each subagent session wraps its `beforeToolCall` with a
+   * {@link LoopGuard} that counts tool-call fingerprints (tool name + sorted
+   * normalized args) and blocks a call the moment it detects a loop — either
+   * the same call repeated `LOOP_THRESHOLD` times in a row, or a short
+   * repeating sequence (period 2–8) cycling `SEQUENCE_REPEATS` times. The
+   * blocked call returns `{ block: true, reason: "【⚠️ループ検知】…" }` so the
+   * model sees the guard's message and can change course instead of burning
+   * turns (and tokens) on a cycle it cannot escape on its own.
+   *
+   * `get_subagent_result` is exempt (`LOOP_GUARD_EXEMPT_TOOLS`): polling it is
+   * a legitimate wait, not a loop. It still updates the fingerprint history so
+   * a real cycle around it is caught.
+   *
+   * Applied live — a subagent session installs its guard when it is built, so
+   * toggling this affects agents started after the change.
+   */
+  loopDetectionEnabled?: boolean;
+  /**
+   * Whether an agent's model may be switched away from the one its frontmatter
+   * pins. Defaults to `true`. Shown in `/agents → Settings` as "Allow agent
+   * switching model".
+   *
+   * When `false`, a frontmatter-pinned model becomes a hard lock: a spawn or
+   * resume that would run the agent on a different model is refused with an
+   * error naming the locked model, rather than silently falling back or
+   * honoring a caller-supplied override. Agents whose frontmatter has no
+   * `model:` are unaffected — there is nothing to lock, and refusing those
+   * would break every parent-inherited-model agent.
+   *
+   * This is the user-level counterpart to `scopeModels`: scopeModels validates
+   * against pi's `enabledModels` allowlist (which models may run at all), while
+   * this pins a specific agent to the model its author chose. Read live by
+   * `guardModelLock` (invocation-config.ts) on both the spawn and resume paths.
+   */
+  allowModelFallback?: boolean;
 }
 
 export type ToolDescriptionMode = "full" | "compact" | "custom";
@@ -296,6 +334,8 @@ export interface SettingsAppliers {
   setShowModel: (b: boolean) => void;
   setViewerMarkdown: (mode: ViewerMarkdownMode) => void;
   setResultDisplay: (mode: ResultDisplayMode) => void;
+  setLoopDetectionEnabled: (b: boolean) => void;
+  setAllowModelFallback: (b: boolean) => void;
 }
 
 /** Emit callback — a subset of `pi.events.emit` to keep helpers testable. */
@@ -307,6 +347,28 @@ const VALID_WIDGET_MODES: ReadonlySet<string> = new Set<WidgetMode>(["all", "bac
 const VALID_VIEWER_MARKDOWN_MODES: ReadonlySet<string> = new Set<ViewerMarkdownMode>(["off", "assistant", "all"]);
 const VALID_RESULT_DISPLAY_MODES: ReadonlySet<string> = new Set<ResultDisplayMode>(["full", "collapsed"]);
 const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>(["model", "direct", "off"]);
+
+/**
+ * In-memory state for the two settings that are read live on the hot path
+ * rather than through an applier closure: the loop guard (loop-guard.ts) and
+ * the model lock (invocation-config.ts). Both need a plain `isX()` read from
+ * modules that have no access to index.ts's closure, so the state lives here —
+ * the same reason `scopeModelsEnabled` lives in model-scope.ts.
+ *
+ * Defaults mirror the `SubagentsSettings` docstrings: both on.
+ */
+let loopDetectionEnabled = true;
+let allowModelFallback = true;
+
+/** Whether the loop guard blocks repeating tool-call cycles. */
+export function isLoopDetectionEnabled(): boolean { return loopDetectionEnabled; }
+/** Set whether the loop guard is active for subagents started after this. */
+export function setLoopDetectionEnabled(b: boolean): void { loopDetectionEnabled = b; }
+
+/** Whether an agent's frontmatter-pinned model may be switched away from. */
+export function isAllowModelFallback(): boolean { return allowModelFallback; }
+/** Set whether agent model switching is allowed (false = frontmatter model is a hard lock). */
+export function setAllowModelFallback(b: boolean): void { allowModelFallback = b; }
 
 // Sanity ceilings — prevent hand-edited configs from asking for values that
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
@@ -403,6 +465,12 @@ function sanitize(raw: unknown): SubagentsSettings {
   }
   if (typeof r.resultDisplay === "string" && VALID_RESULT_DISPLAY_MODES.has(r.resultDisplay)) {
     out.resultDisplay = r.resultDisplay as ResultDisplayMode;
+  }
+  if (typeof r.loopDetectionEnabled === "boolean") {
+    out.loopDetectionEnabled = r.loopDetectionEnabled;
+  }
+  if (typeof r.allowModelFallback === "boolean") {
+    out.allowModelFallback = r.allowModelFallback;
   }
   if (typeof r.workflowsEnabled === "boolean") {
     out.workflowsEnabled = r.workflowsEnabled;
@@ -524,6 +592,8 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (s.viewerMarkdown) appliers.setViewerMarkdown(s.viewerMarkdown);
   if (s.resultDisplay) appliers.setResultDisplay(s.resultDisplay);
   if (typeof s.workflowsEnabled === "boolean") appliers.setWorkflowsEnabled(s.workflowsEnabled);
+  if (typeof s.loopDetectionEnabled === "boolean") appliers.setLoopDetectionEnabled(s.loopDetectionEnabled);
+  if (typeof s.allowModelFallback === "boolean") appliers.setAllowModelFallback(s.allowModelFallback);
 }
 
 /**

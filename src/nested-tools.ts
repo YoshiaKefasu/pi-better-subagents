@@ -16,7 +16,7 @@ import {
   resolveTypeIn,
 } from "./agent-types.js";
 import { loadCustomAgents } from "./custom-agents.js";
-import { applyResumeModel, isolationParam, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "./invocation-config.js";
+import { applyResumeModel, guardModelLock, isolationParam, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "./invocation-config.js";
 import { parseModelChain } from "./model-fallback-chain.js";
 import { resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
@@ -29,6 +29,7 @@ import {
 } from "./output-file.js";
 import { applyResultRange, type ResultRange } from "./result-range.js";
 import { buildRunningProgressBlock } from "./running-progress.js";
+import { isAllowModelFallback } from "./settings.js";
 import { getForegroundOutcomeNote, getStatusNote, partialOutputSuffix } from "./status-note.js";
 import type {
   AgentConfig,
@@ -277,7 +278,9 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         const chain = parseModelChain(invocation.modelInput);
         const resolvedModel = resolveModel(chain[0] ?? invocation.modelInput, ctx.modelRegistry);
         if (typeof resolvedModel === "string") {
-          if (invocation.modelFromParams) return textResult(resolvedModel, true);
+          // params.model と frontmatter 由来のどちらでも、指定モデルが解決不能なら
+          // 親モデルへ黙ってフォールバックせず明示エラーを返す（#2564 の素通り防止）。
+          return textResult(resolvedModel, true);
         } else {
           model = resolvedModel;
           // params.model 指定時も frontmatter 連鎖を重複排除して連結（top-level
@@ -288,6 +291,18 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
           );
         }
       }
+
+      // allowModelFallback === false で frontmatter がモデルを固定しているなら、
+      // 別モデルへの明示指定を拒否する（nested spawn 経路のハードロック）。
+      // 同一モデルなら guardModelLock は素通りするため、frontmatter 由来・親継承には無害。
+      const lockMsg = guardModelLock({
+        allowFallback: isAllowModelFallback(),
+        modelRegistry: ctx.modelRegistry,
+        frontmatterModel: config?.model,
+        requestedModel: model,
+        agentLabel: config?.displayName ?? resolvedType,
+      });
+      if (lockMsg) return textResult(lockMsg, true);
 
       // Same scopeModels policy as the top-level Agent tool — a nested spawn
       // must not escape the allowlist. A "warn" verdict proceeds silently:

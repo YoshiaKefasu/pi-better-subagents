@@ -5,11 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   applyAndEmitLoaded,
   applySettings,
+  isAllowModelFallback,
+  isLoopDetectionEnabled,
   loadSettings,
   persistToastFor,
   type SettingsAppliers,
   saveAndEmitChanged,
   saveSettings,
+  setAllowModelFallback,
+  setLoopDetectionEnabled,
 } from "../src/settings.js";
 
 /**
@@ -282,6 +286,24 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ workflowsEnabled: false });
     writeProject({ workflowsEnabled: "on" } as any);
     // Dropped, not coerced — a truthy string must not switch the feature on.
+    expect(loadSettings(projectDir)).toEqual({});
+  });
+
+  it("round-trips loopDetectionEnabled; drops non-boolean", () => {
+    saveSettings({ loopDetectionEnabled: false }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ loopDetectionEnabled: false });
+    saveSettings({ loopDetectionEnabled: true }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ loopDetectionEnabled: true });
+    writeProject({ loopDetectionEnabled: "off" } as any);
+    expect(loadSettings(projectDir)).toEqual({});
+  });
+
+  it("round-trips allowModelFallback; drops non-boolean", () => {
+    saveSettings({ allowModelFallback: false }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ allowModelFallback: false });
+    saveSettings({ allowModelFallback: true }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ allowModelFallback: true });
+    writeProject({ allowModelFallback: "no" } as any);
     expect(loadSettings(projectDir)).toEqual({});
   });
 
@@ -600,6 +622,8 @@ describe("settings persistence", () => {
         setReportUsage: vi.fn(),
         setShowCost: vi.fn(),
         setShowModel: vi.fn(),
+        setLoopDetectionEnabled: vi.fn(),
+        setAllowModelFallback: vi.fn(),
       };
     });
 
@@ -619,6 +643,22 @@ describe("settings persistence", () => {
 
       applySettings({ showModel: false }, appliers);
       expect(appliers.setShowModel).toHaveBeenCalledWith(false);
+    });
+
+    it("applies loopDetectionEnabled", () => {
+      applySettings({ loopDetectionEnabled: false }, appliers);
+      expect(appliers.setLoopDetectionEnabled).toHaveBeenCalledWith(false);
+
+      applySettings({ loopDetectionEnabled: true }, appliers);
+      expect(appliers.setLoopDetectionEnabled).toHaveBeenCalledWith(true);
+    });
+
+    it("applies allowModelFallback", () => {
+      applySettings({ allowModelFallback: false }, appliers);
+      expect(appliers.setAllowModelFallback).toHaveBeenCalledWith(false);
+
+      applySettings({ allowModelFallback: true }, appliers);
+      expect(appliers.setAllowModelFallback).toHaveBeenCalledWith(true);
     });
 
     it("is a no-op on an empty settings object", () => {
@@ -830,6 +870,8 @@ describe("settings persistence", () => {
         setReportUsage: vi.fn(),
         setShowCost: vi.fn(),
         setShowModel: vi.fn(),
+        setLoopDetectionEnabled: vi.fn(),
+        setAllowModelFallback: vi.fn(),
       };
     });
 
@@ -907,5 +949,34 @@ describe("settings persistence", () => {
         rmSync(filePosingAsCwd, { force: true });
       }
     });
+  });
+});
+
+describe("loop detection + model lock live state", () => {
+  // These four read/write module-level state (not the JSON file), because the
+  // loop guard and model lock need a plain isX() on the hot path. Restore the
+  // defaults after each test so the state never leaks between tests.
+  afterEach(() => {
+    setLoopDetectionEnabled(true);
+    setAllowModelFallback(true);
+  });
+
+  it("defaults both to on", () => {
+    expect(isLoopDetectionEnabled()).toBe(true);
+    expect(isAllowModelFallback()).toBe(true);
+  });
+
+  it("toggles loop detection", () => {
+    setLoopDetectionEnabled(false);
+    expect(isLoopDetectionEnabled()).toBe(false);
+    setLoopDetectionEnabled(true);
+    expect(isLoopDetectionEnabled()).toBe(true);
+  });
+
+  it("toggles model fallback", () => {
+    setAllowModelFallback(false);
+    expect(isAllowModelFallback()).toBe(false);
+    setAllowModelFallback(true);
+    expect(isAllowModelFallback()).toBe(true);
   });
 });

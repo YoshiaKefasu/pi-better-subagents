@@ -212,7 +212,9 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
         const chain = parseModelChain(modelInput);
         const resolved = resolveModel(chain[0] ?? modelInput, ctx.modelRegistry);
         if (typeof resolved === "string") {
-          if (request.model !== undefined) return { ok: false, error: resolved };
+          // request.model と frontmatter 由来のどちらでも、指定モデルが解決不能なら
+          // 親モデルへ黙ってフォールバックせず明示エラーを返す（#2564 の素通り防止）。
+          return { ok: false, error: resolved };
         } else {
           model = resolved;
           // request.model 指定時も frontmatter 連鎖を重複排除して連結

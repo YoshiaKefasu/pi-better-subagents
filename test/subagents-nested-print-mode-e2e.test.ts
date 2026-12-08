@@ -151,7 +151,7 @@ describe("PR #164 nested agents through the real print-mode boundary", () => {
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    if (cwd) rmSync(cwd, { recursive: true, force: true });
+    if (cwd) rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     cwd = undefined;
   });
 

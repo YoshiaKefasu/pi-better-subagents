@@ -953,7 +953,7 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
     const sent = booted.pi.sendMessage.mock.calls.find((c: any[]) => String(c[0]?.content).includes(taskId!))!;
     expect(sent[0].customType).toBe("subagent-notification");
     expect(sent[1]).toMatchObject({ deliverAs: "followUp", triggerTurn: true });
-    expect(String(sent[0].content)).toContain("<result>done here</result>");
+    expect(String(sent[0].content)).toContain("Result:\ndone here");
 
     // …and the inline card follows the background run rather than freezing at
     // whatever `execute` returned.
@@ -993,7 +993,7 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
     await booted.lifecycle.get("session_shutdown")?.({}, workflowCtx());
 
     const sent = await awaitNotification(startedTaskId(result));
-    expect(String(sent[0].content)).toContain("<status>Stopped</status>");
+    expect(String(sent[0].content)).toContain("(Stopped)");
   });
 
   it("reports a script that threw, rather than a run that quietly ended", async () => {
@@ -1004,7 +1004,7 @@ describe("SubagentWorkflow tool — script vs scriptPath vs name", () => {
     );
 
     const sent = await awaitNotification(startedTaskId(result));
-    expect(String(sent[0].content)).toContain("<status>Error:");
+    expect(String(sent[0].content)).toContain("(Error:");
     expect(sent[0].details).toMatchObject({ status: "error" });
     // The reason has to be the *result* too, not only the status line — that is
     // what the collapsed notification row shows.
@@ -1054,10 +1054,10 @@ describe("--subagents-workflow-file", () => {
       ...overrides,
     });
 
-  it("registers the fleet row as soon as a run starts, not when it settles", async () => {
-    // The regression this guards: a run's agents are owned by it, so their
-    // lifecycle callbacks no longer refresh the fleet — and nothing else did,
-    // which left a running workflow invisible in FleetView.
+  it("does not claim a fleet row for a workflow run (workflows live in /agents → Workflows)", async () => {
+    // The new spec: FleetView no longer lists workflow runs — they are handled
+    // through `/agents → Workflows`, so a run must not register a fleet row,
+    // even as its first agent starts.
     const booted = makePi();
     subagentsExtension(booted.pi);
     const context = uiCtx();
@@ -1071,7 +1071,7 @@ describe("--subagents-workflow-file", () => {
     );
 
     const keys = context.ui.setWidget.mock.calls.map((call: any[]) => call[0]);
-    expect(keys, "the run has to claim its row before its first agent starts").toContain("fleet");
+    expect(keys, "a workflow run no longer takes a fleet row").not.toContain("fleet");
   });
 
   it("captures the UI at session_start, before any tool has executed", () => {
@@ -1165,7 +1165,7 @@ describe("--subagents-workflow-file", () => {
     const sent = booted.pi.sendMessage.mock.calls.find((c: any[]) => c[0]?.customType === "workflow-result");
     expect(sent, "the run's outcome must reach the model").toBeTruthy();
     expect(sent![1]).toMatchObject({ deliverAs: "nextTurn" });
-    expect(String(sent![0].content)).toContain("<result>all clear</result>");
+    expect(String(sent![0].content)).toContain("Result:\nall clear");
   });
 
   it("renders the persisted entry through the shared workflow card layout", async () => {

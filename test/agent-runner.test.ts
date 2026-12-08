@@ -133,11 +133,13 @@ import {
   resolveEffectiveMaxTurns,
   resumeAgent,
   runAgent,
+  StreamIdleTimeoutGuard,
   SUBAGENT_TOOL_NAMES,
   setDefaultMaxTurns,
   setGraceTurns,
   setRememberAgents,
 } from "../src/agent-runner.js";
+import { isLoopDetectionEnabled, setLoopDetectionEnabled } from "../src/settings.js";
 import { compileJsonSchema } from "../src/workflow/json-schema.js";
 
 /** The most recent session built by `createSession` — read by `lastToolsPassed()`. */
@@ -194,7 +196,7 @@ function createSession(finalText: string) {
 const ctx = {
   cwd: "/tmp",
   model: undefined,
-  modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
+  modelRegistry: { find: vi.fn((p: string, m: string) => ({ provider: p, id: m, name: m })), getAvailable: vi.fn(() => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }]), getAll: vi.fn(() => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }]) },
   getSystemPrompt: vi.fn(() => "parent prompt"),
   sessionManager: {
     getBranch: vi.fn(() => []),
@@ -662,6 +664,35 @@ describe("agent-runner usage callback wiring", () => {
     });
 
     expect(seen).toEqual([{ input: 10, output: 20, cacheWrite: 5, cacheRead: 90, cost: 0.001 }]);
+  });
+
+  it("resumeAgent streams onTextDelta/onThinkingDelta, resetting text per assistant message", async () => {
+    const { session, listeners } = createSession("RESUMED");
+    const texts: string[] = [];
+    const thinkings: string[] = [];
+
+    session.prompt = vi.fn(async () => {
+      // First assistant message: text streams, then a fresh message begins.
+      for (const l of listeners) l({ type: "message_start", message: { role: "assistant" } });
+      for (const l of listeners) l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Hel" } });
+      for (const l of listeners) l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "lo" } });
+      // Second assistant message (e.g. after a tool round-trip): the text
+      // accumulator must reset, so the first message's words do not leak in.
+      for (const l of listeners) l({ type: "message_start", message: { role: "assistant" } });
+      for (const l of listeners) l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "again" } });
+      // Reasoning streams through its own callback.
+      for (const l of listeners) l({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "hmm" } });
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: "RESUMED" }] });
+    });
+
+    await resumeAgent(session as any, "continue", {
+      onTextDelta: (_d, full) => texts.push(full),
+      onThinkingDelta: (_d, full) => thinkings.push(full),
+    });
+
+    // The second message's fullText starts from its own deltas only.
+    expect(texts).toEqual(["Hel", "Hello", "again"]);
+    expect(thinkings).toEqual(["hmm"]);
   });
 
   it("forwards compaction_end events to onCompaction (only when not aborted)", async () => {
@@ -1806,7 +1837,10 @@ describe("agent-runner async extension tool registration", () => {
     // asynchronously, so there is no active-set narrowing to maintain.
     expect(createAgentSession.mock.calls[0][0].tools).toEqual(["read"]);
     expect(session.setActiveToolsByName).not.toHaveBeenCalled();
-    expect(session.agent.beforeToolCall).toBeUndefined();
+    // The loop guard is NOT live scoping: it installs its own beforeToolCall
+    // hook (so loop detection still works with extensions off), but nothing
+    // that narrows the active tool set.
+    expect(session.agent.beforeToolCall).toBeDefined();
   });
 });
 
@@ -2783,12 +2817,12 @@ describe("agent-runner abort signal forwarding", () => {
   });
 });
 
-// resolveDefaultModel picks the model a subagent runs on. Every failure here is
-// SILENT BY DESIGN: an unresolvable or unavailable `model:` deliberately falls
-// back to the parent's model rather than erroring, because a user's frontmatter
-// pin shouldn't hard-fail a spawn. That makes the availability filter untestable
-// through observed behavior — a broken check just means every model-pinned agent
-// quietly runs on the parent's model, costing whatever the parent costs.
+// resolveDefaultModel picks the model a subagent runs on. When a `model:` IS
+// configured but cannot be resolved, it returns undefined rather than falling
+// back to the parent's model — a frontmatter pin expresses intent (e.g. Explore's
+// cheap haiku), so silently running it on the parent's model would betray that
+// intent and cost whatever the parent costs. runAgent turns that undefined into
+// a hard error. Only when NO model is configured do we fall back to the parent.
 //
 // Exported for this (the file already exports normalizeMaxTurns/setGraceTurns
 // purely for test/agent-runner-settings.test.ts).
@@ -2810,12 +2844,13 @@ describe("resolveDefaultModel", () => {
       .toEqual({ provider: "anthropic", id: "claude-haiku-4-5" });
   });
 
-  it("falls back to the parent when the model is NOT in the available set", () => {
-    // The branch with teeth: without this filter the subagent is handed a model
-    // the user has no credentials for, and the failure surfaces as a runtime
-    // auth error from deep inside createAgentSession instead of a clean fallback.
+  it("returns undefined when the model is NOT in the available set (never falls back to parent)", () => {
+    // The branch with teeth: a pinned model the user has no credentials for must
+    // NOT silently run on the parent's model. Returning undefined lets runAgent
+    // surface a clear error instead of a runtime auth failure deep inside
+    // createAgentSession — or worse, an unintended parent-model spawn.
     const r = registry([haiku]);
-    expect(resolveDefaultModel(parent, r, "openai/gpt-5")).toBe(parent);
+    expect(resolveDefaultModel(parent, r, "openai/gpt-5")).toBeUndefined();
   });
 
   it("trusts `find` when the registry cannot enumerate availability", () => {
@@ -2825,14 +2860,14 @@ describe("resolveDefaultModel", () => {
       .toEqual({ provider: "anthropic", id: "claude-haiku-4-5" });
   });
 
-  it("falls back to the parent when the registry cannot find the model", () => {
+  it("returns undefined when the registry cannot find the model", () => {
     const r = { find: vi.fn(() => undefined), getAvailable: undefined };
-    expect(resolveDefaultModel(parent, r as any, "anthropic/nope")).toBe(parent);
+    expect(resolveDefaultModel(parent, r as any, "anthropic/nope")).toBeUndefined();
   });
 
-  it("falls back to the parent for a model string with no provider prefix", () => {
+  it("returns undefined for a model string with no provider prefix", () => {
     const r = registry([haiku]);
-    expect(resolveDefaultModel(parent, r, "haiku")).toBe(parent);
+    expect(resolveDefaultModel(parent, r, "haiku")).toBeUndefined();
     expect(r.find).not.toHaveBeenCalled();
   });
 
@@ -2905,5 +2940,454 @@ describe("agent-runner FreeTierError — 待機なしの同一モデル即時再
     expect(setModel).toHaveBeenCalledTimes(1);
     // 切替前 1+3 = 4 プロンプト、切替後も同じ予算で 1+3 = 4 プロンプト。
     expect(session.prompt).toHaveBeenCalledTimes(8);
+  });
+});
+
+// Stream idle timeout: 上流が TCP を開いたまま無言で沈黙するケースを検知し、
+// retryable な stream 失敗として表面化する。ツール実行中・チャンク到着時は
+// タイムアウトしないことまで含めて、ガード単体と runAgent 経由の両面で検証する。
+describe("StreamIdleTimeoutGuard", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("fires once the silence window elapses and reports the timeout ms", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    expect(guard.didFire()).toBe(false);
+
+    vi.advanceTimersByTime(179_999);
+    expect(guard.didFire()).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(guard.didFire()).toBe(true);
+  });
+
+  it("does not fire while a tool executes, even past the window", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    guard.toolStart();
+    // ツール実行（長考する bash / テスト実行）中は模型は沈黙してよい。
+    vi.advanceTimersByTime(180_000 * 10);
+    expect(guard.didFire()).toBe(false);
+
+    // ツールが終わった時点で窓を再開する（即座には発火しない）。
+    guard.toolEnd();
+    expect(guard.didFire()).toBe(false);
+    vi.advanceTimersByTime(180_000);
+    expect(guard.didFire()).toBe(true);
+  });
+
+  it("a chunk arrival resets the window, so steady streaming never trips it", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    for (let i = 0; i < 100; i++) {
+      vi.advanceTimersByTime(60_000);
+      guard.activity();
+      expect(guard.didFire()).toBe(false);
+    }
+  });
+
+  it("a timeoutMs of 0 disables the guard entirely", () => {
+    const guard = new StreamIdleTimeoutGuard(0, () => {});
+    guard.arm();
+    vi.advanceTimersByTime(3_600_000);
+    expect(guard.didFire()).toBe(false);
+  });
+
+  it("disarm stops it firing on a later timer tick", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    guard.disarm();
+    vi.advanceTimersByTime(180_000);
+    expect(guard.didFire()).toBe(false);
+  });
+
+  // Regression (BLOCKER timer leak): startTimer() must clear any pending timer
+  // before setting a new one. toolEnd() resumes the window via startTimer(); if
+  // the pre-tool timer isn't cleared it's orphaned and still fires, aborting a
+  // healthy streaming turn. Steady activity at half-window intervals after a
+  // tool must therefore never trip the guard.
+  it("does not leak the pre-tool timer across toolEnd, so steady activity never aborts", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    guard.toolStart();
+    guard.toolEnd();
+    // Half-window (90s) activity for 3 windows (270s total > the 180s window):
+    // each activity() resets the window, so it must never fire.
+    for (let i = 0; i < 3; i++) {
+      vi.advanceTimersByTime(90_000);
+      guard.activity();
+      expect(guard.didFire()).toBe(false);
+    }
+  });
+
+  // The test above is the reviewer's scenario, but a balanced toolStart/toolEnd
+  // leaves no pending timer at toolEnd (toolStart already cleared it), so it
+  // passes with OR without the clear at the top of startTimer. This one makes
+  // startTimer genuinely re-enter while a timer is live — a stray tool_end with
+  // no matching tool_start, which a defensive event stream can deliver. Without
+  // the clear, the old handle is orphaned and fires mid-stream, so this test
+  // fails without the fix and passes only with it.
+  it("does not orphan a live timer when startTimer re-enters", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm(); // timer A: t=0..180s
+    guard.toolEnd(); // depth already 0 → startTimer re-enters with A pending
+    vi.advanceTimersByTime(90_000);
+    guard.activity(); // the live timer resets to t=90..270s
+    vi.advanceTimersByTime(90_000); // t=180: orphaned A would fire here
+    expect(guard.didFire()).toBe(false);
+  });
+
+  // Regression (fail-open on a stale tool depth): this guard object is reused
+  // across the run's prompt loop. If a prior prompt ended abnormally (abort /
+  // thrown prompt) the matching `tool_execution_end` never arrives, leaving
+  // toolDepth stuck > 0. arm() must reset it, or startTimer's `toolDepth > 0`
+  // bail makes the guard never fire again — a silently-hung upstream would hang
+  // forever instead of being aborted + retried.
+  it("arm() resets a stale tool depth so a later silence still fires", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    guard.toolStart();
+    // Prior prompt dies mid-tool: no toolEnd(), toolDepth stuck at 1.
+    guard.arm(); // next prompt: must clear the stale depth
+    vi.advanceTimersByTime(180_000);
+    expect(guard.didFire()).toBe(true);
+  });
+
+  // A context compaction runs long without any streaming event, and the model
+  // isn't expected to speak until it settles — so it must suspend the silence
+  // window exactly like a tool execution does.
+  it("does not fire during a compaction window, even past the timeout", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    guard.compactionStart();
+    vi.advanceTimersByTime(180_000 * 10);
+    expect(guard.didFire()).toBe(false);
+    // compaction settles → the window resumes, so a subsequent silence fires.
+    guard.compactionEnd();
+    expect(guard.didFire()).toBe(false);
+    vi.advanceTimersByTime(180_000);
+    expect(guard.didFire()).toBe(true);
+  });
+
+  // An aborted compaction still delivers a terminal compaction_end; the window
+  // must close on it too, or the guard stays suspended forever (fail-open).
+  it("closes the compaction window on an aborted compaction_end", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    guard.compactionStart();
+    vi.advanceTimersByTime(180_000 * 10);
+    expect(guard.didFire()).toBe(false);
+    guard.compactionEnd(); // aborted compaction still closes the window
+    vi.advanceTimersByTime(180_000);
+    expect(guard.didFire()).toBe(true);
+  });
+
+  it("arm() clears a stale compaction window", () => {
+    const guard = new StreamIdleTimeoutGuard(180_000, () => {});
+    guard.arm();
+    guard.compactionStart();
+    // Compaction never settles (abnormal end) → compactionWindow stuck true.
+    guard.arm(); // next prompt resets it
+    vi.advanceTimersByTime(180_000);
+    expect(guard.didFire()).toBe(true);
+  });
+});
+
+describe("agent-runner response idle timeout", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** prompt が abort されるまで決して解決しない（無言で沈黙する上流）session。 */
+  function silentSession() {
+    const { session } = createSession("SHOULD NOT COMPLETE");
+    session.prompt = vi.fn(
+      () =>
+        new Promise((_resolve, reject) => {
+          // 実機と同じく abort で pending の prompt が解決される。
+          session.abort = vi.fn(() => reject(new Error("aborted")));
+        }),
+    );
+    return session;
+  }
+
+  it("aborts a silently-hung upstream and surfaces a retryable stream failure", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+    const session = silentSession();
+    createAgentSession.mockResolvedValue({ session });
+
+    const run = runAgent(ctx, "Explore", "go", { pi, streamIdleTimeoutMs: 180_000 });
+    // drain 中の reject を unhandled 扱いにしないためハンドラを先行添付する。
+    run.catch(() => {});
+    // abort → prompt reject → catch → failure 差し替え → reject が全て
+    // マイクロタスクで解決するのを待ってから assertion する（expect().rejects は
+    // 同期構築なので、reject 前に評価すると未解決 Promise を掴んでしまう）。
+    // runAgent が idleGuard.arm() で setTimeout を登録するのは createAgentSession
+    // 解決後の複数マイクロタスク先。仮想時刻を 2 回に分けて 180s ずつ進めることで、
+    // 1 回目の途中で arm() が登録され、いずれかの進行で無通信窓が確実に満了する
+    // （arm からの 180s 経過で発火し、文言は timeoutMs 由来の "after 180000ms" のまま）。
+    await vi.advanceTimersByTimeAsync(180_000);
+    await vi.advanceTimersByTimeAsync(180_000);
+
+    // ガードが abort したこと、そして文言が RETRYABLE_STREAM_ERRORS に乗ること
+    // （classifyRetryFailureFamily が "stream" を返す）を直接確認する。
+    expect(session.abort).toHaveBeenCalled();
+    await expect(run).rejects.toThrow(/response idle timeout after 180000ms/);
+    const { classifyRetryFailureFamily } = await import("../src/agent-manager.js");
+    expect(classifyRetryFailureFamily("response idle timeout after 180000ms")).toBe("stream");
+  });
+
+  it("does not time out while a tool executes", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+    const { session, listeners } = createSession("OK");
+    createAgentSession.mockResolvedValue({ session });
+    // 1回目の prompt: ツール実行を挟んで長時間沈黙する（ツール中は模型は沈黙してよい）。
+    // ツール終了後に text を流して正常完走させる。
+    session.prompt = vi.fn(async () => {
+      listeners.forEach((l) => {
+        l({ type: "tool_execution_start", toolName: "bash", args: {} });
+      });
+      // ツール実行中にタイムアウト窓を大きく超過させる。
+      await vi.advanceTimersByTimeAsync(180_000 * 5);
+      listeners.forEach((l) => {
+        l({ type: "tool_execution_end", toolName: "bash" });
+      });
+      listeners.forEach((l) => {
+        l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "done" } });
+      });
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: "done" }] });
+    });
+
+    await runAgent(ctx, "Explore", "go", { pi, streamIdleTimeoutMs: 180_000 });
+
+    // タイムアウトで abort されていない（ツール実行が守られた）ことの証拠。
+    expect(session.abort).not.toHaveBeenCalled();
+  });
+
+  it("does not time out while chunks keep arriving", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+    const { session, listeners } = createSession("streamed");
+    createAgentSession.mockResolvedValue({ session });
+    session.prompt = vi.fn(async () => {
+      // 60秒ごとにチャンクが届く（窓 180秒より短い間隔）。合計 180秒超でも発火しない。
+      for (let i = 0; i < 10; i++) {
+        listeners.forEach((l) => {
+          l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x" } });
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: "streamed" }] });
+    });
+
+    await runAgent(ctx, "Explore", "go", { pi, streamIdleTimeoutMs: 180_000 });
+
+    expect(session.abort).not.toHaveBeenCalled();
+  });
+});
+
+// resumeAgent も runAgent と同じくガードを張る（リトライ2回目以降の resume が
+// 無通信で永久に止まらないように）。オプション無しでもガードがイベントを
+// 受け取れること（購読条件）まで含めて検証する。
+describe("resumeAgent response idle timeout", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** prompt が abort されるまで決して解決しない（無言で沈黙する上流）session。 */
+  function silentSession() {
+    const { session } = createSession("SHOULD NOT COMPLETE");
+    session.prompt = vi.fn(
+      () =>
+        new Promise((_resolve, reject) => {
+          session.abort = vi.fn(() => reject(new Error("aborted")));
+        }),
+    );
+    return session;
+  }
+
+  it("aborts a silently-hung upstream and throws a retryable idle timeout", async () => {
+    const session = silentSession();
+    const run = resumeAgent(session as any, "continue", { streamIdleTimeoutMs: 180_000 });
+    run.catch(() => {});
+    // arm() のタイマー登録を確実に終えてから窓を満了させる（runAgent 側と同理由）。
+    await vi.advanceTimersByTimeAsync(180_000);
+    await vi.advanceTimersByTimeAsync(180_000);
+
+    expect(session.abort).toHaveBeenCalled();
+    await expect(run).rejects.toThrow(/response idle timeout after 180000ms/);
+  });
+
+  it("does not time out while a tool executes", async () => {
+    const { session, listeners } = createSession("OK");
+    session.prompt = vi.fn(async () => {
+      listeners.forEach((l) => {
+        l({ type: "tool_execution_start", toolName: "bash", args: {} });
+      });
+      await vi.advanceTimersByTimeAsync(180_000 * 5);
+      listeners.forEach((l) => {
+        l({ type: "tool_execution_end", toolName: "bash" });
+      });
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: "done" }] });
+    });
+
+    const result = await resumeAgent(session as any, "continue", { streamIdleTimeoutMs: 180_000 });
+
+    expect(session.abort).not.toHaveBeenCalled();
+    expect(result.failure).toBeUndefined();
+  });
+
+  it("does not time out while chunks keep arriving, even with no optional callbacks", async () => {
+    // ここでは onToolActivity 等を一切渡さない。ガードが有効なら購読され、
+    // チャンク到着で窓がリセットされる（購読条件の回帰）。
+    const { session, listeners } = createSession("streamed");
+    session.prompt = vi.fn(async () => {
+      for (let i = 0; i < 10; i++) {
+        listeners.forEach((l) => {
+          l({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "x" } });
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+      }
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: "streamed" }] });
+    });
+
+    const result = await resumeAgent(session as any, "continue", { streamIdleTimeoutMs: 180_000 });
+
+    expect(session.abort).not.toHaveBeenCalled();
+    expect(result.failure).toBeUndefined();
+  });
+});
+
+// 思考ループ検知（thought-loop-guard × agent-runner 結合）：`thinking_delta` が
+// 同じフレーズを 4 回反復したら abort → "KISSで考えすぎるな！進めなさい" を自動
+// 再送し、上限超過時は明示エラーで打ち切る。runAgent / resumeAgent の両面で検証する。
+describe("thinking loop guard wiring", () => {
+  const LINE = "I should check the configuration file again";
+  const KICK = "KISSで考えすぎるな！進めなさい";
+
+  /** `thinking_delta` が 4 回反復した時点で abort を呼ぶ prompt を差し込む。 */
+  function loopSession(maxLoops: number) {
+    const { session, listeners } = createSession("DONE");
+    let calls = 0;
+    session.prompt = vi.fn(async () => {
+      calls++;
+      if (calls > maxLoops) {
+        session.messages.push({ role: "assistant", content: [{ type: "text", text: "DONE" }] });
+        return;
+      }
+      for (const l of listeners) l({ type: "message_start", message: { role: "assistant", content: [] } });
+      for (let i = 0; i < 4; i++) {
+        for (const l of listeners) {
+          l({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: `\n${LINE}` } });
+        }
+      }
+      // ガードが abort() を呼ぶと prompt は reject する（pi と同じ形状）。
+      // abort は差し替えず、最初の vi.fn を保ったまま throw するよう実装する：
+      // 呼び出しカウントは最初のモックに記録される（差し替えると最初の abort が消える）。
+      (session.abort as any).mockImplementation(() => {
+        throw new Error("aborted");
+      });
+    });
+    return { session, getCalls: () => calls };
+  }
+
+  it("runAgent: 4 回反復で abort し、KICK プロンプトで継続して回復する", async () => {
+    const { session } = loopSession(1);
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(session.abort).toHaveBeenCalled();
+    expect(session.prompt).toHaveBeenCalledTimes(2);
+    expect(String(session.prompt.mock.calls[1][0])).toBe(KICK);
+    expect(result.responseText).toBe("DONE");
+    expect(result.failure).toBeUndefined();
+  });
+
+  it("runAgent: 上限（3 回）を超えると明示エラーで打ち切る", async () => {
+    // prompt が投げ続け、abort で reject する session。上限到達で打ち切り。
+    const { session } = loopSession(Number.POSITIVE_INFINITY);
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(session.abort).toHaveBeenCalledTimes(4);
+    // 初回 1 + 再送 3 = 4 プロンプトで打ち切り。KICK が渡っている。
+    expect(session.prompt).toHaveBeenCalledTimes(4);
+    expect(String(session.prompt.mock.calls[1][0])).toBe(KICK);
+    expect(result.failure).toMatch(/思考ループが解消せず/);
+    // lastThrown を undefined にしているため throw せず resolve する。
+    expect(result.responseText).toBeDefined();
+  });
+
+  it("resumeAgent: 4 回反復で abort し、KICK プロンプトで継続して回復する", async () => {
+    const { session } = loopSession(1);
+
+    const result = await resumeAgent(session as any, "continue");
+
+    expect(session.abort).toHaveBeenCalled();
+    expect(session.prompt).toHaveBeenCalledTimes(2);
+    expect(String(session.prompt.mock.calls[1][0])).toBe(KICK);
+    expect(result.text).toBe("DONE");
+    expect(result.failure).toBeUndefined();
+  });
+
+  it("resumeAgent: 上限（3 回）超過で明示エラー（throw）する", async () => {
+    const { session } = loopSession(Number.POSITIVE_INFINITY);
+
+    await expect(resumeAgent(session as any, "continue")).rejects.toThrow(/思考ループが解消せず/);
+    expect(session.prompt).toHaveBeenCalledTimes(4);
+    expect(String(session.prompt.mock.calls[1][0])).toBe(KICK);
+  });
+
+  it("通常思考（別の文を挟む）では abort しない", async () => {
+    const { session, listeners } = createSession("OK");
+    session.prompt = vi.fn(async () => {
+      for (const l of listeners) l({ type: "message_start", message: { role: "assistant", content: [] } });
+      const lines = [LINE, "Now considering the second approach in detail here", "Actually the first path was better after all ok", "Let me verify my assumptions once more carefully"];
+      for (let round = 0; round < 3; round++) {
+        for (const l2 of lines) {
+          for (const l of listeners) {
+            l({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: `\n${l2}` } });
+          }
+        }
+      }
+      session.messages.push({ role: "assistant", content: [{ type: "text", text: "OK" }] });
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(session.abort).not.toHaveBeenCalled();
+    expect(session.prompt).toHaveBeenCalledTimes(1);
+    expect(result.responseText).toBe("OK");
+  });
+
+  it("loopDetectionEnabled: false では思考ループが発火・abort しない", async () => {
+    // 無効時は getThoughtLoopGuard が undefined を返し、observe も consumeFired も
+    // 何もしない（= KICK 再送・abort・打ち切りが起きない）。設定を切り替えて
+    // 結合的に確認し、後続テストへ影響しないよう元に戻す。
+    const before = isLoopDetectionEnabled();
+    setLoopDetectionEnabled(false);
+    try {
+      const { session, listeners } = createSession("DONE");
+      session.prompt = vi.fn(async () => {
+        for (const l of listeners) l({ type: "message_start", message: { role: "assistant", content: [] } });
+        // ループを完成させる 4 回反復を流す（有効なら abort → KICK 再送になる）。
+        for (let i = 0; i < 4; i++) {
+          for (const l of listeners) {
+            l({ type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: `\n${LINE}` } });
+          }
+        }
+        session.messages.push({ role: "assistant", content: [{ type: "text", text: "DONE" }] });
+      });
+      createAgentSession.mockResolvedValue({ session });
+
+      const result = await runAgent(ctx, "Explore", "go", { pi });
+
+      expect(session.abort).not.toHaveBeenCalled();
+      expect(session.prompt).toHaveBeenCalledTimes(1);
+      expect(result.responseText).toBe("DONE");
+      expect(result.failure).toBeUndefined();
+    } finally {
+      setLoopDetectionEnabled(before);
+    }
   });
 });

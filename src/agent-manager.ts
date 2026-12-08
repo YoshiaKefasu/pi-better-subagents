@@ -253,6 +253,8 @@ interface SpawnOptions {
   onToolActivity?: (activity: ToolActivity) => void;
   /** Called on streaming text deltas from the assistant response. */
   onTextDelta?: (delta: string, fullText: string) => void;
+  /** Called on streaming thinking deltas (before visible text) — see RunOptions.onThinkingDelta. */
+  onThinkingDelta?: (delta: string, fullText: string) => void;
   /** Called when the agent session is created (for accessing session stats). */
   onSessionCreated?: (session: AgentSession) => void;
   /** Called at the end of each agentic turn with the cumulative count. */
@@ -284,6 +286,10 @@ interface ResumeOptions {
   isBackground?: boolean;
   /** Called on tool start/end with activity info (for streaming progress to UI). */
   onToolActivity?: (activity: ToolActivity) => void;
+  /** Called on streaming thinking deltas (before visible text) — see RunOptions.onThinkingDelta. */
+  onThinkingDelta?: (delta: string, fullText: string) => void;
+  /** Called on streaming text deltas from the assistant response. */
+  onTextDelta?: (delta: string, fullText: string) => void;
   /** Called once per assistant message_end with that message's usage delta. */
   onAssistantUsage?: (usage: { input: number; output: number; cacheWrite: number }) => void;
   /** Called when the session successfully compacts. */
@@ -355,6 +361,13 @@ const RETRYABLE_STREAM_ERRORS = [
   "epipe",
   "read tcp",
   "wsarecv",
+  // 自前のストリーム無通信アイドルタイムアウト（agent-runner の StreamIdleTimeoutGuard）が
+  // abort した際に表面化させる文言。上流が TCP を開いたまま沈黙するケースを
+  // 既存の stream 切断リトライ（retryStreamFailure）に乗せる。
+  // NOTE: 文言は "response idle timeout"。既存の model-fallback-chain.ts は
+  // "stream idle timeout" を UPSTREAM_UNREACHABLE_PATTERNS（フォールバック扱い）
+  // に分類するため、そこと衝突しないよう自前ガード用の文言を分けている。
+  "response idle timeout",
 ] as const;
 
 /**
@@ -518,6 +531,24 @@ export function classifyRetryFailureFamily(failure: unknown): RetryFailureFamily
   if (isRetryableStreamFailure(failure)) return "stream";
   if (isTransientRetryableFailure(failure)) return "transient";
   return "none";
+}
+
+/**
+ * その failure が自前の無通信アイドルタイムアウト（StreamIdleTimeoutGuard が
+ * abort して表面化させた "response idle timeout after <ms>ms"）かどうか。
+ *
+ * retryStreamFailure の時間予算（maxElapsedMs）は「突入 → 1 回目の再送」の
+ * 間にリトライループが使える総時間を測る。既定では streamIdleTimeoutMs と
+ * maxElapsedMs が同じ 180_000 なので、無通信タイムアウトは 1 回で時間予算を
+ * 使い切ってしまい、2 回目以降の再送が elapsedExceeded() で即 break されて
+ * いた（= 無通信で沈黙した上流に対し 1 回も再送されない）。
+ *
+ * この関数で無通信タイムアウトを識別し、その直後の 1 回の再送は時間予算を
+ * 超えていても行わせる（MIN_IDLE_RETRIES = 1 = 試行 2 回分）。回数予算
+ * （maxAttempts）は通常どおり効くため、無限再送にはならない。
+ */
+export function isIdleTimeoutFailure(failure: unknown): boolean {
+  return retryableSearchText(failure).includes("response idle timeout");
 }
 
 /**
@@ -1010,6 +1041,9 @@ export class AgentManager {
       inheritContext: options.inheritContext,
       thinkingLevel: options.thinkingLevel,
       structuredOutput: options.structuredOutput,
+      // Stream idle timeout: abort a silently-hung upstream and let the
+      // manager's stream retry auto-resend (see StreamIdleTimeoutGuard).
+      streamIdleTimeoutMs: retrySettings.streamIdleTimeoutMs,
       resumeSessionFile: options.resumeSessionFile,
       nested: options.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,
@@ -1030,6 +1064,7 @@ export class AgentManager {
       },
       onTurnEnd: options.onTurnEnd,
       onTextDelta: options.onTextDelta,
+      onThinkingDelta: options.onThinkingDelta,
       onAssistantUsage: (usage) => {
         addUsage(record.lifetimeUsage, usage);
         this.onUsage?.(record, usage);
@@ -1104,6 +1139,13 @@ export class AgentManager {
         }
         let finalResponseText = responseText;
         let finalFailure = failure;
+        // リトライで回復したか。無通信タイムアウトは session.abort() 経由で
+        // runAgent が aborted: true を返すため、リトライ成功時は下の aborted
+        // 優先分岐に堕とされず completed にする（.catch 側と同一の成功扱い）。
+        let retrySucceeded = false;
+        // リトライを実行して打ち切った（時間/回数予算切れ）かどうか。この場合の
+        // aborted は「外部 abort」ではなく「リトライ不能な故障」なので error に倒す。
+        let retryAttemptedAndExhausted = false;
         // 判定の優先順位：classifyRetryFailureFamily（usage-limit > upstream > stream / transient > none）。
         // 429 系・502 系はリトライに回さない — runAgent 内でフォールバック
         // 済み（枯渇時を含む）のため、ここで同一モデルに粘ると CPA 側の
@@ -1119,18 +1161,20 @@ export class AgentManager {
         if (shouldRetry(failure, retrySettings, record, options)) {
           const retryResult = await this.retryStreamFailure(record, retrySettings, options.signal, failure, options);
           if (retryResult.succeeded) {
+            retrySucceeded = true;
             finalResponseText = retryResult.text;
             finalFailure = undefined;
           } else {
+            retryAttemptedAndExhausted = true;
             finalFailure = retryResult.failure;
           }
         }
         // Don't overwrite status if externally stopped via abort()
         if (record.status !== "stopped") {
-          // Precedence: a hard abort keeps "aborted"; then a failed final turn
-          // (provider error that pi resolved instead of rejecting, #144) is an
-          // honest "error" — not a completion with an empty or stale result.
-          if (aborted) {
+          // Precedence: a hard abort keeps "aborted" — but only when the stream
+          // retry did NOT recover. A recovered idle-timeout abort is a success
+          // (matches the .catch tail below), not an aborted run.
+          if (aborted && !retrySucceeded && !retryAttemptedAndExhausted) {
             record.status = "aborted";
           } else if (finalFailure) {
             record.status = "error";
@@ -1237,8 +1281,20 @@ export class AgentManager {
     const maxAttempts = family === "transient" ? settings.transientMaxAttempts : settings.maxAttempts;
     // 進捗リセットで更新し得るため let（下記 resetOnProgress を参照）。
     let startedAt = Date.now();
+    // 直前の failure が無通信アイドルタイムアウトか。既定では streamIdleTimeoutMs
+    // と maxElapsedMs が同じ 180_000 なので、無通信タイムアウトは 1 回で時間予算を
+    // 使い切って 2 回目以降の再送が elapsedExceeded() で即 break されていた。
+    // そのため「直前が無通信タイムアウトなら、時間予算を超えていても最低 1 回は
+    // 再送する」（= 試行 2 回分）。回数予算（maxAttempts）は通常どおり効くため
+    // 無限再送にはならない。詳細は isIdleTimeoutFailure の doc を参照。
+    let idleTimeoutGraceAvailable = isIdleTimeoutFailure(initialFailure);
     const elapsedExceeded = (): boolean =>
       settings.maxElapsedMs > 0 && Date.now() - startedAt >= settings.maxElapsedMs;
+    // 時間予算超過でも再送を 1 回だけ許す（無通信タイムアウトの最低 2 試行保証）。
+    // idleTimeoutGraceAvailable は再送 1 回で消費するので、resetOnProgress が
+    // attempt を 2 に戻しても保証が二重に効くことはない（無限再送の防止）。
+    const elapsedBudgetExceeded = (): boolean =>
+      elapsedExceeded() && !idleTimeoutGraceAvailable;
 
     let lastFailure = retryFailureText(initialFailure);
     // 進捗リセットの累計回数。MAX_PROGRESS_RESETS で頭打ちにして、
@@ -1251,7 +1307,7 @@ export class AgentManager {
       if (isAgentStopped(record) || record.abortController?.signal.aborted || parentSignal?.aborted) {
         return { succeeded: false, failure: lastFailure };
       }
-      if (elapsedExceeded()) break;
+      if (elapsedBudgetExceeded()) break;
       // parentSignal と record 側のどちらかが abort されたら即 resolve（最大60秒の
       // ブロッキングを避ける）。sleep 後のガードは残す（resolve 後に abort の場合）。
       await sleepAbortableMs(
@@ -1261,7 +1317,7 @@ export class AgentManager {
       if (isAgentStopped(record) || record.abortController?.signal.aborted || parentSignal?.aborted) {
         return { succeeded: false, failure: lastFailure };
       }
-      if (elapsedExceeded()) break;
+      if (elapsedBudgetExceeded()) break;
 
       // この再送に入る前にどこまで会話が「実質的に」進んでいたか。resumeAgent が
       // また切れて戻ってきた時点で成功ターン数か toolUses が増えていれば、その
@@ -1290,6 +1346,9 @@ export class AgentManager {
       };
 
       try {
+        // 保証された再送 1 回をここで消費する。この再送がまた無通信タイムアウトで
+        // 失敗しても、以降は時間予算で打ち切られる（無限再送の防止）。
+        idleTimeoutGraceAvailable = false;
         // リトライ時は元プロンプトではなく、エラー内容を含んだ継続指示を送る。
         // これにより「同じプロンプトが再送される」問題を防ぎ、かつエージェントに
         // 「途中で切れた、続けて」という文脈を伝える。ユーザーからは、裏で steer 相当の
@@ -1304,6 +1363,7 @@ export class AgentManager {
           : `（ストリーム接続が切れました。エラー: ${failureSnippet}）\n続きを進めてください。`;
         const result = await resumeAgent(session, retryPrompt, {
           signal: record.abortController?.signal,
+          streamIdleTimeoutMs: settings.streamIdleTimeoutMs,
           onLiveProgress: (live) => {
             record.liveProgress = live;
           },
@@ -1311,6 +1371,8 @@ export class AgentManager {
             if (activity.type === "end") record.toolUses++;
             options.onToolActivity?.(activity);
           },
+          onThinkingDelta: options.onThinkingDelta,
+          onTextDelta: options.onTextDelta,
           onAssistantUsage: (usage) => {
             addUsage(record.lifetimeUsage, usage);
             this.onUsage?.(record, usage);
@@ -1331,7 +1393,6 @@ export class AgentManager {
           return { succeeded: true, text: result.text };
         }
         lastFailure = result.failure;
-        // 429 系・上流到達不能はリトライを打ち切る（同一モデルで粘らない）。
         // フォールバックは runAgent の役目であり、ここでは回数消費だけになるため。
         const nextFamily = classifyRetryFailureFamily(result.failure);
         if (nextFamily === "usage-limit" || nextFamily === "upstream") {
@@ -1629,16 +1690,21 @@ export class AgentManager {
     const retryOptions: SpawnOptions = {
       description: record.description,
       onToolActivity: options?.onToolActivity,
+      onThinkingDelta: options?.onThinkingDelta,
+      onTextDelta: options?.onTextDelta,
       onAssistantUsage: options?.onAssistantUsage,
       onCompaction: options?.onCompaction,
     };
 
     try {
       const { text, failure } = await resumeAgent(record.session, prompt, {
+        streamIdleTimeoutMs: retrySettings.streamIdleTimeoutMs,
         onToolActivity: (activity) => {
           if (activity.type === "end") record.toolUses++;
           options?.onToolActivity?.(activity);
         },
+        onThinkingDelta: options?.onThinkingDelta,
+        onTextDelta: options?.onTextDelta,
         onAssistantUsage: (usage) => {
           addUsage(record.lifetimeUsage, usage);
           this.onUsage?.(record, usage);
@@ -1766,15 +1832,20 @@ export class AgentManager {
     const retryOptions: SpawnOptions = {
       description: record.description,
       onToolActivity: options.onToolActivity,
+      onThinkingDelta: options.onThinkingDelta,
+      onTextDelta: options.onTextDelta,
       onAssistantUsage: options.onAssistantUsage,
       onCompaction: options.onCompaction,
     };
 
     const promise = resumeAgent(record.session, prompt, {
+      streamIdleTimeoutMs: retrySettings.streamIdleTimeoutMs,
       onToolActivity: (activity) => {
         if (activity.type === "end") record.toolUses++;
         options.onToolActivity?.(activity);
       },
+      onThinkingDelta: options.onThinkingDelta,
+      onTextDelta: options.onTextDelta,
       onAssistantUsage: (usage) => {
         addUsage(record.lifetimeUsage, usage);
         this.onUsage?.(record, usage);

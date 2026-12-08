@@ -4,6 +4,7 @@ import { Type } from "@sinclair/typebox";
 import { parseModelChain } from "./model-fallback-chain.js";
 import { describeModel, type ModelRegistry, resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
+import { isAllowModelFallback } from "./settings.js";
 import type { AgentConfig, AgentInvocation, IsolationMode, ThinkingLevel } from "./types.js";
 
 /**
@@ -162,6 +163,58 @@ export function resolveModelWithFrontmatterFallbacks(
 }
 
 /**
+ * Enforce the `allowModelFallback: false` hard lock (the "Allow agent switching
+ * model: off" setting).
+ *
+ * When model switching is disallowed and an agent's frontmatter pins a model,
+ * that pinned model becomes a lock: a caller-supplied override that would run
+ * the agent on a *different* model is refused with an error naming the locked
+ * model. This is the user-level counterpart to `checkModelScope` — scopeModels
+ * validates against pi's `enabledModels` allowlist, while this pins a specific
+ * agent to the model its author chose.
+ *
+ * Passes through (returns undefined) when:
+ *   - switching is allowed (`allowFallback: true`) — the common case, zero cost;
+ *   - the frontmatter pins no model — there is nothing to lock, and refusing
+ *     here would break every parent-inherited-model agent;
+ *   - no model was resolved for the request — nothing to compare;
+ *   - the frontmatter model fails to resolve — a broken pin must not hard-fail
+ *     a resume that would otherwise work, so it is left to the caller's own
+ *     frontmatter handling (which proceeds on the parent model);
+ *   - the requested model IS the locked model — no switch, no refusal.
+ *
+ * Returns an error string only when a real switch to a different model is
+ * attempted while locked. The caller turns that into a textResult so the
+ * orchestrator sees why the spawn/resume did not proceed.
+ */
+export function guardModelLock(args: {
+  allowFallback: boolean;
+  modelRegistry: ModelRegistry;
+  /** The agent's frontmatter `model:` (raw chain string). This is what gets locked. */
+  frontmatterModel?: string;
+  /** The model the request would run on (already resolved). */
+  requestedModel?: Model<any>;
+  /** Display name used in the refusal message. */
+  agentLabel: string;
+}): string | undefined {
+  if (args.allowFallback) return undefined;
+  if (!args.frontmatterModel) return undefined;
+  if (!args.requestedModel) return undefined;
+  const head = parseModelChain(args.frontmatterModel)[0] ?? args.frontmatterModel;
+  const locked = resolveModel(head, args.modelRegistry);
+  if (typeof locked === "string") return undefined;
+  if (locked.provider === args.requestedModel.provider && locked.id === args.requestedModel.id) {
+    return undefined;
+  }
+  const lockedLabel = `${locked.provider}/${locked.id}`;
+  const requestedLabel = `${args.requestedModel.provider}/${args.requestedModel.id}`;
+  return (
+    `Model is locked to ${lockedLabel} for "${args.agentLabel}" ` +
+    `(Allow agent switching model: off). Switching to ${requestedLabel} was refused.`
+  );
+}
+
+/**
  * resume 時に live session のモデルを有効値へ合わせる。優先順位は新規 spawn
  * （agent-runner の resolveDefaultModel）と同じ: 明示指定 > frontmatter > 親モデル。
  * thinking が無条件に再適用されるのと対称にするためのもので、これが無いと
@@ -173,6 +226,9 @@ export function resolveModelWithFrontmatterFallbacks(
  *   （無駄な model_change 追記とプロンプトキャッシュ破壊を避ける）
  * - frontmatter 由来の失敗は握って続行（resume を失敗させない）。
  *   明示指定の失敗だけエラー文字列で返し、呼び出し元が textResult 化する。
+ * - allowModelFallback === false で frontmatter がモデルを固定している場合、
+ *   別モデルへの明示指定は guardModelLock が拒否する（spawn / resume 両方で
+ *   フロントマター固定をハードロックするため）。
  */
 export async function applyResumeModel(args: {
   modelRegistry: ModelRegistry;
@@ -208,6 +264,19 @@ export async function applyResumeModel(args: {
     target = args.parentModel;
   }
   if (!target) return undefined;
+  // allowModelFallback === false で frontmatter がモデルを固定しているなら、
+  // 明示指定による別モデルへの切替を拒否する。frontmatter 由来（!fromParams）
+  // の場合は固定モデルそのものへ戻るのでロックは関係ない。
+  if (fromParams) {
+    const lockMsg = guardModelLock({
+      allowFallback: isAllowModelFallback(),
+      modelRegistry: args.modelRegistry,
+      frontmatterModel: args.frontmatterModel,
+      requestedModel: target,
+      agentLabel: args.agentLabel,
+    });
+    if (lockMsg) return lockMsg;
+  }
   const scopeVerdict = checkModelScope({
     model: target,
     cwd: args.cwd,

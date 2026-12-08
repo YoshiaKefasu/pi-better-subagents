@@ -60,7 +60,7 @@ function ctx() {
     ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn() },
     cwd: "/tmp",
     model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
+    modelRegistry: { find: vi.fn((p: string, m: string) => ({ provider: p, id: m, name: m })), getAvailable: vi.fn(() => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }]), getAll: vi.fn(() => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }]) },
     sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
     getSystemPrompt: vi.fn(() => "parent"),
   } as any;
@@ -102,7 +102,13 @@ function nestedTools(settled: { status: string; result: string }) {
       agent.execute("call-1", params, undefined, undefined, {
         cwd: configCwd,
         model: undefined,
-        modelRegistry: { find: () => ({ provider: "anthropic", id: "allowed" }), getAvailable: () => [] },
+        // resolveModel が候補を列挙できるよう、Explore のフロントマター固定モデルを
+        // 候補に含める（空配列だと #2564 の素通り防止により spawn 前にエラーになる）。
+        modelRegistry: {
+          find: () => ({ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }),
+          getAvailable: () => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }],
+          getAll: () => [{ provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" }],
+        },
       } as any),
   };
 }

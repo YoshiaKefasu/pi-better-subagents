@@ -32,6 +32,14 @@ export interface SubagentsRetrySettings {
    * Applies to both families. 0 disables the elapsed cap (attempts only).
    */
   maxElapsedMs: number;
+  /**
+   * Stream idle timeout: how long the upstream may stay silent (no events at
+   * all) while the runner awaits a response before the runner aborts the
+   * session and surfaces a retryable "response idle timeout" failure. Tool
+   * execution windows are excluded — a long bash command or test run never
+   * trips it. 0 disables the guard.
+   */
+  streamIdleTimeoutMs: number;
 }
 
 export const DEFAULT_SUBAGENTS_RETRY_SETTINGS: SubagentsRetrySettings = {
@@ -42,6 +50,7 @@ export const DEFAULT_SUBAGENTS_RETRY_SETTINGS: SubagentsRetrySettings = {
   transientBaseDelayMs: 0,
   transientBackoffCapMs: 60_000,
   maxElapsedMs: 180_000,
+  streamIdleTimeoutMs: 180_000,
 };
 
 const MAX_ATTEMPTS_CEILING = 100;
@@ -50,6 +59,7 @@ const TRANSIENT_MAX_ATTEMPTS_CEILING = 100;
 const TRANSIENT_BASE_DELAY_MS_CEILING = 300_000;
 const TRANSIENT_BACKOFF_CAP_MS_CEILING = 600_000;
 const MAX_ELAPSED_MS_CEILING = 3_600_000;
+const STREAM_IDLE_TIMEOUT_MS_CEILING = 3_600_000;
 
 type PartialRetrySettings = Partial<SubagentsRetrySettings>;
 
@@ -136,6 +146,16 @@ function readRetrySection(path: string): PartialRetrySettings {
       result.maxElapsedMs = value.maxElapsedMs as number;
     } else {
       reject("maxElapsedMs", `expected an integer 0-${MAX_ELAPSED_MS_CEILING}`);
+    }
+    if (value.streamIdleTimeoutMs === undefined) { /* unset — default applies */ }
+    else if (
+      Number.isInteger(value.streamIdleTimeoutMs) &&
+      (value.streamIdleTimeoutMs as number) >= 0 &&
+      (value.streamIdleTimeoutMs as number) <= STREAM_IDLE_TIMEOUT_MS_CEILING
+    ) {
+      result.streamIdleTimeoutMs = value.streamIdleTimeoutMs as number;
+    } else {
+      reject("streamIdleTimeoutMs", `expected an integer 0-${STREAM_IDLE_TIMEOUT_MS_CEILING}`);
     }
     return result;
   } catch {

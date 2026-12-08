@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "../src/invocation-config.js";
+import { guardModelLock, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "../src/invocation-config.js";
+import type { ModelRegistry } from "../src/model-resolver.js";
 import type { AgentConfig } from "../src/types.js";
 
 function makeConfig(overrides: Partial<AgentConfig> = {}): AgentConfig {
@@ -201,5 +202,97 @@ describe("resolveModelWithFrontmatterFallbacks", () => {
     expect(resolveModelWithFrontmatterFallbacks("provider/A", undefined)).toBeUndefined();
     expect(resolveModelWithFrontmatterFallbacks("provider/A", "")).toBeUndefined();
     expect(resolveModelWithFrontmatterFallbacks(undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe("guardModelLock", () => {
+  const LOCKED = { provider: "provider", id: "locked", name: "locked" };
+  const OTHER = { provider: "provider", id: "other", name: "other" };
+
+  function makeRegistry(models: { provider: string; id: string; name?: string }[]): ModelRegistry {
+    return {
+      find: (provider, modelId) => models.find(m => m.provider === provider && m.id === modelId),
+      getAll: () => models,
+      getAvailable: () => models,
+    };
+  }
+
+  const registry = makeRegistry([LOCKED, OTHER]);
+
+  it("passes through when fallback is allowed (the default)", () => {
+    expect(
+      guardModelLock({
+        allowFallback: true,
+        modelRegistry: registry,
+        frontmatterModel: "provider/locked",
+        requestedModel: OTHER as never,
+        agentLabel: "Explore",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("passes through when the frontmatter pins no model", () => {
+    // Nothing to lock — refusing here would break every parent-inherited agent.
+    expect(
+      guardModelLock({
+        allowFallback: false,
+        modelRegistry: registry,
+        frontmatterModel: undefined,
+        requestedModel: OTHER as never,
+        agentLabel: "Explore",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("passes through when no model was resolved for the request", () => {
+    expect(
+      guardModelLock({
+        allowFallback: false,
+        modelRegistry: registry,
+        frontmatterModel: "provider/locked",
+        requestedModel: undefined,
+        agentLabel: "Explore",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("passes through when the requested model IS the locked model", () => {
+    expect(
+      guardModelLock({
+        allowFallback: false,
+        modelRegistry: registry,
+        frontmatterModel: "provider/locked",
+        requestedModel: LOCKED as never,
+        agentLabel: "Explore",
+      }),
+    ).toBeUndefined();
+  });
+
+  it("refuses a switch to a different model while locked", () => {
+    const msg = guardModelLock({
+      allowFallback: false,
+      modelRegistry: registry,
+      frontmatterModel: "provider/locked",
+      requestedModel: OTHER as never,
+      agentLabel: "Explore",
+    });
+    expect(msg).toBeDefined();
+    expect(msg).toContain("provider/locked");
+    expect(msg).toContain("provider/other");
+    expect(msg).toContain("Explore");
+    expect(msg).toContain("Allow agent switching model: off");
+  });
+
+  it("passes through when the frontmatter model cannot be resolved", () => {
+    // A broken pin must not hard-fail a resume that would otherwise work.
+    expect(
+      guardModelLock({
+        allowFallback: false,
+        modelRegistry: registry,
+        frontmatterModel: "ghost/nonexistent",
+        requestedModel: OTHER as never,
+        agentLabel: "Explore",
+      }),
+    ).toBeUndefined();
   });
 });

@@ -109,9 +109,9 @@ describe("cost display", () => {
 
   describe("the background completion notification the model reads", () => {
     /**
-     * The <task-notification> text sent into the parent conversation. Held
-     * behind a 200ms nudge debounce (plus batch finalization), so this polls
-     * rather than waiting a fixed beat.
+     * The plain-text completion notification sent into the parent conversation.
+     * Held behind a 200ms nudge debounce (plus batch finalization), so this
+     * polls rather than waiting a fixed beat.
      */
     async function notificationText(pi: any): Promise<string> {
       for (let i = 0; i < 60 && pi.sendMessage.mock.calls.length === 0; i++) {
@@ -133,7 +133,7 @@ describe("cost display", () => {
 
       await spawnBackground(tools);
 
-      expect(await notificationText(pi)).toContain("<estimated_cost_usd>0.0123</estimated_cost_usd>");
+      expect(await notificationText(pi)).toContain("~$0.0123");
     });
 
     it("omits it when disabled — this is LLM context, not a display", async () => {
@@ -146,8 +146,8 @@ describe("cost display", () => {
       await spawnBackground(tools);
 
       const text = await notificationText(pi);
-      expect(text).toContain("<total_tokens>");
-      expect(text).not.toContain("estimated_cost_usd");
+      expect(text).toContain("tokens");
+      expect(text).not.toContain("~$");
     });
 
     it("omits it for a model with no pricing data", async () => {
@@ -156,7 +156,7 @@ describe("cost display", () => {
 
       await spawnBackground(tools);
 
-      expect(await notificationText(pi)).not.toContain("estimated_cost_usd");
+      expect(await notificationText(pi)).not.toContain("~$");
     });
   });
 

@@ -86,7 +86,20 @@ export function ctx(overrides: Record<string, unknown> = {}) {
     ui: { setStatus: vi.fn(), setWidget: vi.fn(), notify: vi.fn(), addAutocompleteProvider: vi.fn() },
     cwd: process.cwd(),
     model: undefined,
-    modelRegistry: { find: vi.fn(), getAvailable: vi.fn(() => []) },
+    // `find` は実レジストリと同じく「見つかれば Model、無ければ undefined」を返す。
+    // `getAvailable` は resolveModel の候補列挙に使われるため、少なくとも Explore の
+    // フロントマター固定モデル（anthropic/claude-haiku-4-5）を含める。空配列を返すと
+    // resolveModel が候補を列挙できず必ず失敗し、#2564 の素通り防止により spawn 前に
+    // エラーになるため、フロントマター固定エージェントを spawn するテストが全滅する。
+    modelRegistry: {
+      find: vi.fn((provider: string, modelId: string) => ({ provider, id: modelId, name: modelId })),
+      getAvailable: vi.fn(() => [
+        { provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" },
+      ] as any[]),
+      getAll: vi.fn(() => [
+        { provider: "anthropic", id: "claude-haiku-4-5", name: "claude-haiku-4-5" },
+      ] as any[]),
+    },
     sessionManager: { getSessionId: vi.fn(() => "s1"), getBranch: vi.fn(() => []) },
     getSystemPrompt: vi.fn(() => "parent"),
     ...overrides,

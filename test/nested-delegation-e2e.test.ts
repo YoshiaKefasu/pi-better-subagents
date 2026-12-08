@@ -89,7 +89,7 @@ describe("nested delegation e2e (real pi-mono, faux model)", () => {
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true });
+    for (const d of tmpDirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
   it("a child with allowed_subagents spawns its own child, and the output travels back up", async () => {
@@ -272,7 +272,7 @@ describe("nested delegation e2e (real pi-mono, faux model)", () => {
       // ...and it streamed the child's own turn, not just the seeded prompt.
       expect(workerTranscript).toContain(WORKER_MARKER);
     } finally {
-      if (transcriptRoot) rmSync(transcriptRoot, { recursive: true, force: true });
+      if (transcriptRoot) rmSync(transcriptRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

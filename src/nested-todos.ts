@@ -99,7 +99,8 @@ function textResult(text: string, isError = false) {
   return { content: [{ type: "text" as const, text }], isError, details: {} };
 }
 
-function renderTodos(items: SubagentTodo[]): string {
+/** ToDo 配列を親向け・結果向けの共通テキストに描画する（ループ強制終了報告でも再利用）。 */
+export function renderTodos(items: SubagentTodo[]): string {
   if (items.length === 0) return "No todos. Use op \"set\" to create some.";
   const mark = (status: TodoStatus): string =>
     status === "completed" ? "[x]" : status === "in_progress" ? "[~]" : "[ ]";
