@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { renderRunningAgentStatus } from "../src/index.js";
 import type { WidgetMode } from "../src/types.js";
-import { type AgentActivity, AgentWidget, fgPreservingNestedStyles, formatCost, formatSessionTokens } from "../src/ui/agent-widget.js";
+import { type AgentActivity, AgentWidget, fgPreservingNestedStyles, formatCost, formatSessionTokens, highlightSelected } from "../src/ui/agent-widget.js";
 
 describe("formatSessionTokens", () => {
   const theme = { fg: (c: string, s: string) => `<${c}>${s}</${c}>`, bold: (s: string) => s };
@@ -143,7 +143,7 @@ describe("AgentWidget", () => {
   it("renders background agents in 'background' mode", () => {
     const manager = { listAgents: () => [makeRecord("background", { isBackground: true })] };
     const lines = renderLines(manager, "background", () => "background");
-    expect(lines).toContain("Agents");
+    expect(lines).toContain("Main Agent");
     expect(lines).toContain("background description");
   });
 
@@ -524,5 +524,137 @@ describe("AgentWidget overflow accounting", () => {
     agent.status = "completed";
     widget.markFinished(agent.id);
     expect(render()).toContain("resumed description");
+  });
+});
+
+describe("AgentWidget selection highlight", () => {
+  // Emulates pi's real theme: only `selectedBg` yields a background sequence.
+  const SELECTED_BG = "\u001b[48;2;217;119;87m";
+  const hlTheme = {
+    fg: (_c: string, s: string) => s,
+    bold: (s: string) => s,
+    getBgAnsi: (c: string) => (c === "selectedBg" ? SELECTED_BG : ""),
+  };
+
+  function record(id: string, status: string) {
+    return {
+      id,
+      type: "general-purpose",
+      description: `${id} description`,
+      status,
+      toolUses: 0,
+      startedAt: Date.now(),
+      completedAt: status === "completed" ? Date.now() : undefined,
+      lifetimeUsage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      compactionCount: 0,
+      isBackground: true,
+    };
+  }
+
+  function makeActivity(): AgentActivity {
+    return { activeTools: new Map(), toolUses: 0, responseText: "", turnCount: 1 } as AgentActivity;
+  }
+
+  /** Render the widget with the fleet list's selection set to (active, index). */
+  function renderWithSelection(agent: any, active: boolean, index: number): string {
+    const activity = new Map([[agent.id, makeActivity()]]);
+    const widget = new AgentWidget({ listAgents: () => [agent] } as any, activity, () => "all");
+    let factory: any;
+    widget.setUICtx({ setStatus: () => {}, setWidget: (_k: any, c: any) => { factory = c; } } as any);
+    widget.setSelection(active, index);
+    widget.update();
+    if (!factory) return "";
+    return factory({ terminal: { columns: 200 }, requestRender: () => {} }, hlTheme).render().join("\n");
+  }
+
+  /** Render `count` running agents with the selection on `selectedIndex` (0 = Main Agent). */
+  function renderOverflowWithSelection(count: number, selectedIndex: number): string {
+    const agents = Array.from({ length: count }, (_, i) => record(`bg${i}`, "running"));
+    const activity = new Map(agents.map(a => [a.id, makeActivity()]));
+    const widget = new AgentWidget({ listAgents: () => agents } as any, activity, () => "all");
+    let factory: any;
+    widget.setUICtx({ setStatus: () => {}, setWidget: (_k: any, c: any) => { factory = c; } } as any);
+    widget.setSelection(true, selectedIndex);
+    widget.update();
+    if (!factory) return "";
+    return factory({ terminal: { columns: 200 }, requestRender: () => {} }, hlTheme).render().join("\n");
+  }
+
+  /** 2 finished (1 line each) + 6 running (2 lines each), selection on the last running one. */
+  function renderMixedOverflowWithSelection(): string {
+    const agents = [
+      ...Array.from({ length: 2 }, (_, i) => record(`fin${i}`, "completed")),
+      ...Array.from({ length: 6 }, (_, i) => record(`run${i}`, "running")),
+    ];
+    const activity = new Map(agents.map(a => [a.id, makeActivity()]));
+    const widget = new AgentWidget({ listAgents: () => agents } as any, activity, () => "all");
+    let factory: any;
+    widget.setUICtx({ setStatus: () => {}, setWidget: (_k: any, c: any) => { factory = c; } } as any);
+    widget.setSelection(true, 8); // main=0, then 8 agents → last running is index 8
+    widget.update();
+    if (!factory) return "";
+    return factory({ terminal: { columns: 200 }, requestRender: () => {} }, hlTheme).render().join("\n");
+  }
+
+  it("paints the orange badge highlight with 1-space padding around the text", () => {
+    expect(highlightSelected(hlTheme, "Main Agent")).toBe(`${SELECTED_BG}\u001b[38;2;0;0;0m Main Agent \u001b[39m\u001b[49m`);
+  });
+
+  it("highlights the Main Agent heading when it is selected (index 0)", () => {
+    const lines = renderWithSelection(record("bg", "running"), true, 0);
+    expect(lines).toContain("Main Agent");
+    expect(lines).toContain(SELECTED_BG);
+  });
+
+  it("highlights the selected subagent's name, not the others (index 1)", () => {
+    const lines = renderWithSelection(record("bg", "running"), true, 1);
+    const selectedRow = lines.split("\n").find(l => l.includes("bg description")) ?? "";
+    expect(selectedRow).toContain(SELECTED_BG);
+    // The Main Agent heading on the same render is NOT highlighted.
+    const heading = lines.split("\n").find(l => l.includes("Main Agent")) ?? "";
+    expect(heading).not.toContain(SELECTED_BG);
+  });
+
+  it("leaves every row unhighlighted when the selection is inactive", () => {
+    const lines = renderWithSelection(record("bg", "running"), false, 1);
+    expect(lines).not.toContain(SELECTED_BG);
+  });
+
+  it("renders a selected agent's name as plain text with no badge when unselected", () => {
+    // Unselected running row: plain text, no background at all.
+    const lines = renderWithSelection(record("bg", "running"), false, 1);
+    const row = lines.split("\n").find(l => l.includes("bg description")) ?? "";
+    expect(row).not.toContain(SELECTED_BG);
+    // The name still renders as text (the default displayName for this type).
+    expect(row).toContain("Agent");
+  });
+
+  it("keeps the selected row visible when the roster overflows", () => {
+    // 12 running agents overflow MAX_WIDGET_LINES (12). Select the LAST one so
+    // the window has to scroll to keep the highlight on a row that is drawn —
+    // filling from the top would cut it off and leave nothing highlighted.
+    const lines = renderOverflowWithSelection(12, 12);
+    const selectedRow = lines.split("\n").find(l => l.includes("bg11 description")) ?? "";
+    expect(selectedRow, "the selected (last) row must render with the highlight").toContain(SELECTED_BG);
+  });
+
+  it("keeps the selected row visible when overflow mixes 1-line and 2-line rows", () => {
+    // 2 finished (1 line each) + 6 running (2 lines each) overflow the cap.
+    // Select the LAST agent (a 2-line running one): a head-based window anchor
+    // can drop it when the earlier rows are taller than assumed, so the window
+    // must anchor upward from the selected row to keep it drawn + highlighted.
+    const lines = renderMixedOverflowWithSelection();
+    const selectedRow = lines.split("\n").find(l => l.includes("run5 description")) ?? "";
+    expect(selectedRow, "the selected last row must render with the highlight").toContain(SELECTED_BG);
+  });
+
+  it("paints the orange badge highlight even when getBgAnsi reports the bare background-reset", () => {
+    const noSelectionBgTheme = {
+      fg: (_c: string, s: string) => s,
+      bold: (s: string) => s,
+      getBgAnsi: () => "\u001b[49m",
+      inverse: (s: string) => `<inv>${s}</inv>`,
+    };
+    expect(highlightSelected(noSelectionBgTheme, "Main Agent")).toBe(`${SELECTED_BG}\u001b[38;2;0;0;0m Main Agent \u001b[39m\u001b[49m`);
   });
 });

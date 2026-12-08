@@ -149,6 +149,22 @@ export function hasAgentBadge(type: string | undefined): boolean {
   return type !== undefined && resolveAgentColor(getConfig(type).color) !== undefined;
 }
 
+/**
+ * Render a registered agent's display name as plain text — no badge, no
+ * configured color. Used where the widget shows an unselected row, so the
+ * agent color stays reserved for the selected row's highlight and the row
+ * reads as ordinary text rather than a chip.
+ */
+export function renderAgentNamePlain(
+  type: string | undefined,
+  theme: AgentNameTheme,
+  style: AgentNameStyle = {},
+): string {
+  const name = type ? getConfig(type).displayName : "Agent";
+  const text = style.bold ? theme.bold(name) : name;
+  return style.fallbackColor ? theme.fg(style.fallbackColor, text) : text;
+}
+
 /** Render a registered agent's display name with its configured color. */
 export function renderAgentName(
   type: string | undefined,

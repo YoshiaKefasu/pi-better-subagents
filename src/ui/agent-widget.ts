@@ -5,11 +5,11 @@
  * Uses the callback form of setWidget for themed rendering.
  */
 
-import { truncateToWidth } from "@earendil-works/pi-tui";
-import { renderAgentName } from "../agent-color.js";
+import { sliceByColumn, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { renderAgentNameLabel, renderAgentNamePlain } from "../agent-color.js";
 import { type AgentManager, isTopLevelAgent } from "../agent-manager.js";
 import { getConfig } from "../agent-types.js";
-import type { AgentInvocation, SubagentType, WidgetMode } from "../types.js";
+import type { AgentInvocation, AgentRecord, SubagentType, WidgetMode } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent, type LifetimeUsage, type SessionLike } from "../usage.js";
 
 // ---- Constants ----
@@ -39,6 +39,14 @@ const TOOL_DISPLAY: Record<string, string> = {
 export type Theme = {
   fg(color: string, text: string): string;
   bold(text: string): string;
+  /**
+   * Present on pi's real theme. Used to paint the selected row's highlight:
+   * the theme's `selectedBg` token behind the ordinary text color. Optional so
+   * a plain `{ fg, bold }` test theme still typechecks — without it the
+   * highlight falls back to inverse video, or to no highlight at all.
+   */
+  getBgAnsi?(color: string): string;
+  inverse?(text: string): string;
 };
 
 export type UICtx = {
@@ -55,6 +63,8 @@ export interface AgentActivity {
   activeTools: Map<string, string>;
   toolUses: number;
   responseText: string;
+  /** Streaming thinking text, cleared once visible response text begins. Optional so partial activity snapshots (tests, disk restores) stay valid. */
+  thinkingText?: string;
   session?: SessionLike;
   /** Current turn count. */
   turnCount: number;
@@ -96,6 +106,26 @@ export function fgPreservingNestedStyles(theme: Theme, color: string, text: stri
   const styledEmpty = theme.fg(color, "");
   const styleStart = styledEmpty.replace(/\u001b\[(?:0|39)m/g, "");
   return theme.fg(color, text.replace(/\u001b\[(?:0|39)m/g, reset => `${reset}${styleStart}`));
+}
+
+/** Close an ANSI background set by `theme.getBgAnsi(...)` (reset-background, keeps foreground). */
+const _BG_RESET = "\u001b[49m";
+
+/**
+ * Paint `text` as the selected row: the theme's `selectedBg` behind the text
+ * as passed in (callers hand it already in the text color, so the same color
+ * that reads on the terminal background reads on `selectedBg`). Selection is
+ * the only thing that gets a background here — an unselected row is plain
+ * text — so the highlighted row reads as the one the arrow keys are on.
+ *
+ * Falls back to inverse video when the theme has no background-token accessor
+ * — or when that accessor reports the bare background-reset (`\u001b[49m`, a
+ * no-op on such a terminal, i.e. it has no real selection background) — so a
+ * test theme without one still shows *something*; a theme with neither returns
+ * `text` unchanged.
+ */
+export function highlightSelected(theme: Theme, text: string): string {
+  return renderAgentNameLabel(text, "orange", theme, { bold: true });
 }
 
 /** Format a token count compactly: "33.8k token", "1.2M token". */
@@ -213,15 +243,62 @@ export function buildInvocationTags(
   };
 }
 
-/** Truncate text to a single line, max `len` chars. */
-function truncateLine(text: string, len = 60): string {
+/** Truncate text to a single line, max `len` chars, keeping the head. */
+export function truncateLine(text: string, len = 60): string {
   const line = text.split("\n").find(l => l.trim())?.trim() ?? "";
   if (line.length <= len) return line;
   return line.slice(0, len) + "…";
 }
 
-/** Build a human-readable activity string from currently-running tools or response text. */
-export function describeActivity(activeTools: Map<string, string>, responseText?: string): string {
+/**
+ * Truncate text to a single line, max `maxLen` **columns**, keeping the **tail**.
+ *
+ * The streaming counterpart to `truncateLine`: while an agent is thinking or
+ * answering, the newest characters land at the right edge, so a head-keeping cut
+ * freezes the line on text that never changes and hides the stream. Keeping the
+ * tail instead — `…` prefix, latest chars flush right — makes the line read as
+ * live: each delta pushes the window left and the newest word is always on
+ * screen.
+ *
+ * Reads the *last* non-empty line, since that is where multi-line streamed text
+ * is currently growing. Widths are measured in terminal columns (a CJK char is
+ * 2), matching the `truncateToWidth` clamp that later runs over the widget row —
+ * cutting by character count would leave that clamp to swallow the newest wide
+ * characters this exists to show.
+ */
+export function tailLine(text: string, maxLen = 60): string {
+  const line = text.split("\n").filter(l => l.trim()).pop()?.trim() ?? "";
+  if (visibleWidth(line) <= maxLen) return line;
+  // Leave 1 column for the leading `…`, and slice from the *end* of the line so
+  // what survives is its newest (rightmost) text. Slicing from column 0 instead
+  // would take the head — the oldest characters — and cut the stream off at the
+  // right edge, which is the exact failure this helper exists to prevent.
+  const total = visibleWidth(line);
+  const budget = Math.max(1, maxLen - 1);
+  return "…" + sliceByColumn(line, Math.max(0, total - budget), budget, true);
+}
+
+/**
+ * Build a human-readable activity string from currently-running tools, response
+ * text, or — before any text streams — the model's thinking.
+ *
+ * Priority: active tools > response text > thinking tail > "thinking…". The
+ * thinking tail only surfaces while the model is reasoning and has emitted no
+ * visible text yet, which is exactly the window a bare "thinking…" used to
+ * leave opaque.
+ *
+ * `maxWidth` caps the streamed response / thinking line; callers with a wide
+ * surface (the conversation viewer) pass their content width so reasoning isn't
+ * cut to the widget's default 60 chars on an otherwise roomy terminal. Streamed
+ * text keeps its **tail** (`tailLine`), so the newest characters stay visible
+ * while the line streams.
+ */
+export function describeActivity(
+  activeTools: Map<string, string>,
+  responseText?: string,
+  thinkingText?: string,
+  maxWidth?: number,
+): string {
   if (activeTools.size > 0) {
     const groups = new Map<string, number>();
     for (const toolName of activeTools.values()) {
@@ -240,9 +317,15 @@ export function describeActivity(activeTools: Map<string, string>, responseText?
     return parts.join(", ") + "…";
   }
 
-  // No tools active — show truncated response text if available
+  // No tools active — show the tail of the response text if available
   if (responseText && responseText.trim().length > 0) {
-    return truncateLine(responseText);
+    return tailLine(responseText, maxWidth);
+  }
+
+  // Still reasoning, nothing visible yet — show the tail of the latest thinking
+  // line, so the newest reasoning characters stay on screen as they stream in.
+  if (thinkingText && thinkingText.trim().length > 0) {
+    return tailLine(thinkingText, maxWidth);
   }
 
   return "thinking…";
@@ -252,12 +335,16 @@ export function describeActivity(activeTools: Map<string, string>, responseText?
 
 export class AgentWidget {
   private uiCtx: UICtx | undefined;
-  private widgetFrame = 0;
   private widgetInterval: ReturnType<typeof setInterval> | undefined;
   /** Tracks how many turns each finished agent has survived. Key: agent ID, Value: turns since finished. */
   private finishedTurnAge = new Map<string, number>();
   /** How many extra turns errors/aborted agents linger (completed agents clear after 1 turn). */
   private static readonly ERROR_LINGER_TURNS = 2;
+
+  /** Whether the fleet list's selection is active (arrow keys are on the widget). */
+  private selectionActive = false;
+  /** Which roster row the selection is on: 0 = the Main Agent heading, 1..N = subagents. */
+  private selectedIndex = 0;
 
   /** Whether the widget callback is currently registered with the TUI. */
   private widgetRegistered = false;
@@ -368,9 +455,41 @@ export class AgentWidget {
     this.finishedTurnAge.delete(agentId);
   }
 
-  /** Render a finished agent line. */
-  private renderFinishedLine(a: { id: string; type: SubagentType; status: string; description: string; toolUses: number; startedAt: number; completedAt?: number; error?: string; lifetimeUsage?: LifetimeUsage }, theme: Theme): string {
-    const modeLabel = getPromptModeLabel(a.type);
+  /**
+   * Reflect the fleet list's selection onto the widget. `index` 0 is the Main
+   * Agent heading, 1..N are the subagents in `getSelectionRoster()` order —
+   * the same rows the widget renders, so the highlight lands on a row that is
+   * actually drawn. The fleet list calls this on every arrow move; the widget
+   * only repaints.
+   */
+  setSelection(active: boolean, index: number): void {
+    this.selectionActive = active;
+    this.selectedIndex = index;
+    this.tui?.requestRender();
+  }
+
+  /** Drop the selection when the fleet list deactivates (Esc / prompt focus). */
+  clearSelection(): void {
+    this.setSelection(false, 0);
+  }
+
+  /**
+   * The agents the fleet list navigates, in the same order the widget renders
+   * them: every top-level agent the current mode shows that is running, queued,
+   * or a finished one still lingering, earliest-started first. The fleet list
+   * renders none of these rows itself (it lives below the editor as a hint
+   * line), so both sides read one list and the selected row's highlight and
+   * the selected row are a 1:1 match.
+   */
+  getSelectionRoster() {
+    return this.widgetAgents()
+      .filter(a => a.status === "running"
+        || (a.completedAt != null && this.shouldShowFinished(a.id, a.status)))
+      .sort((a, b) => a.startedAt - b.startedAt);
+  }
+
+  /** Render a finished agent line, given an already-styled name and mode tag. */
+  private renderFinishedLine(a: { id: string; type: SubagentType; status: string; description: string; toolUses: number; startedAt: number; completedAt?: number; error?: string; lifetimeUsage?: LifetimeUsage }, name: string, modeTag: string, theme: Theme): string {
     const duration = formatMs((a.completedAt ?? Date.now()) - a.startedAt);
 
     let icon: string;
@@ -405,65 +524,42 @@ export class AgentWidget {
     if (costText) parts.push(costText);
     parts.push(duration);
 
-    const modeTag = modeLabel ? ` ${theme.fg("dim", `(${modeLabel})`)}` : "";
-    return `${icon} ${renderAgentName(a.type, theme, { fallbackColor: "dim" })}${modeTag}  ${theme.fg("dim", a.description)} ${theme.fg("dim", "·")} ${theme.fg("dim", parts.join(" · "))}${statusText}`;
+    return `${icon} ${name}${modeTag}  ${theme.fg("dim", a.description)} ${theme.fg("dim", "·")} ${theme.fg("dim", parts.join(" · "))}${statusText}`;
   }
 
   /**
-   * Render the widget content. Called from the registered widget's render() callback,
-   * reading live state each time instead of capturing it in a closure.
+   * Render one roster entry's row(s) at selection index `selIndex`. A running
+   * agent is two lines (header + activity); queued and finished are one each.
+   * The name is plain text when the row is unselected and gets the selectedBg
+   * highlight when it is the one the arrow keys are on — the agent's own color
+   * badge is gone, so selection is the only background on the widget.
    */
-  private renderWidget(tui: any, theme: Theme): string[] {
-    const allAgents = this.widgetAgents();
-    const running = allAgents.filter(a => a.status === "running");
-    const queued = allAgents.filter(a => a.status === "queued");
-    const finished = allAgents.filter(a =>
-      a.status !== "running" && a.status !== "queued" && a.completedAt
-      && this.shouldShowFinished(a.id, a.status),
-    );
+  private renderAgentRows(a: AgentRecord, selIndex: number, theme: Theme, truncate: (line: string) => string, maxActivityLen?: number): string[] {
+    const selected = this.selectionActive && this.selectedIndex === selIndex;
+    const modeLabel = getPromptModeLabel(a.type);
+    const modeTag = modeLabel ? ` ${theme.fg("dim", `(${modeLabel})`)}` : "";
 
-    const hasActive = running.length > 0 || queued.length > 0;
-    const hasFinished = finished.length > 0;
+    const renderName = (bold: boolean): string => selected
+      ? highlightSelected(theme, getDisplayName(a.type))
+      : renderAgentNamePlain(a.type, theme, { bold, fallbackColor: a.status === "running" ? undefined : "dim" });
 
-    // Nothing to show — return empty (widget will be unregistered by update())
-    if (!hasActive && !hasFinished) return [];
-
-    const w = tui.terminal.columns;
-    const truncate = (line: string) => truncateToWidth(line, w);
-    const headingColor = hasActive ? "accent" : "dim";
-    const headingIcon = hasActive ? "●" : "○";
-    const frame = SPINNER[this.widgetFrame % SPINNER.length];
-
-    // Build sections separately for overflow-aware assembly.
-    // Each running agent = 2 lines (header + activity), finished = 1 line, queued = 1 line.
-
-    const finishedLines: string[] = [];
-    for (const a of finished) {
-      finishedLines.push(truncate(theme.fg("dim", "├─") + " " + this.renderFinishedLine(a, theme)));
-    }
-
-    const runningLines: string[][] = []; // each entry is [header, activity]
-    for (const a of running) {
-      const modeLabel = getPromptModeLabel(a.type);
-      const modeTag = modeLabel ? ` ${theme.fg("dim", `(${modeLabel})`)}` : "";
-      const elapsed = formatMs(Date.now() - a.startedAt);
-
+    if (a.status === "running") {
+      const frame = SPINNER[Math.floor(Date.now() / 80) % SPINNER.length];
       const bg = this.agentActivity.get(a.id);
       const toolUses = bg?.toolUses ?? a.toolUses;
-      // Spend comes from the record, never from the activity tracker: the record
-      // is the one that survives the agent finishing, and the one nested-tools
-      // folds a hidden child's spend into. Reading the tracker while an agent
-      // runs and the record once it stops made the figure jump at completion.
+      // Spend comes from the record, never from the activity tracker — see the
+      // note below; the record outlives the run and carries a nested child's.
       const tokens = getLifetimeTotal(a.lifetimeUsage);
       const contextPercent = getSessionContextPercent(bg?.session);
       const tokenText = tokens > 0 ? formatSessionTokens(tokens, contextPercent, theme, a.compactionCount) : "";
       const costText = this.showCost() ? formatCost(getLifetimeCost(a.lifetimeUsage)) : "";
+      const elapsed = formatMs(Date.now() - a.startedAt);
 
       const parts: string[] = [];
       if (this.showModel()) {
         // Leading, and paired: a thinking level means nothing without the model
-        // it applies to. The tag is taken from buildInvocationTags rather than
-        // rebuilt so the "(asked X)" annotation survives.
+        // it applies to. Tags come from buildInvocationTags so the "(asked X)"
+        // annotation survives.
         const { modelName, tags } = buildInvocationTags(a.invocation);
         if (modelName) parts.push(modelName);
         const thinkingTag = tags.find(tag => tag.startsWith("thinking: "));
@@ -475,99 +571,152 @@ export class AgentWidget {
       if (costText) parts.push(costText);
       parts.push(elapsed);
       const statsText = parts.join(" · ");
+      const activity = bg
+        ? describeActivity(bg.activeTools, bg.responseText, bg.thinkingText, maxActivityLen)
+        : "thinking…";
 
-      const activity = bg ? describeActivity(bg.activeTools, bg.responseText) : "thinking…";
-
-      runningLines.push([
-        truncate(theme.fg("dim", "├─") + ` ${theme.fg("accent", frame)} ${renderAgentName(a.type, theme, { bold: true })}${modeTag}  ${theme.fg("muted", a.description)} ${theme.fg("dim", "·")} ${fgPreservingNestedStyles(theme, "dim", statsText)}`),
-        truncate(theme.fg("dim", "│  ") + theme.fg("dim", `  ⎿  ${activity}`)),
-      ]);
+      return [
+        truncate(theme.fg("dim", "├─") + ` ${theme.fg("accent", frame)} ${renderName(true)}${modeTag}  ${theme.fg("muted", a.description)} ${theme.fg("dim", "·")} ${fgPreservingNestedStyles(theme, "dim", statsText)}`),
+        truncate(theme.fg("dim", "│  ") + theme.fg("dim", `  ↳  ${activity}`)),
+      ];
     }
 
+    if (a.status === "queued") {
+      return [
+        truncate(theme.fg("dim", "├─") + ` ${theme.fg("muted", "◦")} ${renderName(false)}${modeTag}  ${theme.fg("dim", a.description)}`),
+      ];
+    }
+
+    // finished
+    return [
+      truncate(theme.fg("dim", "├─") + " " + this.renderFinishedLine(a, renderName(false), modeTag, theme)),
+    ];
+  }
+
+  /**
+   * Render the widget content. Called from the registered widget's render() callback,
+   * reading live state each time instead of capturing it in a closure.
+   */
+  private renderWidget(tui: any, theme: Theme): string[] {
+    // The roster the fleet list navigates: running + lingering-finished agents,
+    // earliest-started first. The Main Agent heading is selection index 0; these
+    // rows are 1..N. Queued agents are NOT navigable — they have no session to
+    // open — so they render as one summary line below the roster, skipped by ↑↓.
+    const roster = this.getSelectionRoster();
+    const queued = this.widgetAgents().filter(a => a.status === "queued");
+
+    const hasActive = roster.some(a => a.status === "running") || queued.length > 0;
+
+    // Nothing to show — return empty (widget will be unregistered by update()).
+    if (roster.length === 0 && queued.length === 0) return [];
+
+    const w = tui.terminal.columns;
+    const truncate = (line: string) => truncateToWidth(line, w);
+    // The `↳ ` activity line's literal chrome — rail `│  ` + two spaces + arrow —
+    // is 8 visible columns. Passing what's left to `describeActivity` lets the
+    // streamed tail run out to the right edge instead of stopping at the default
+    // 60 chars; `truncateToWidth` still trims the header line, which carries more
+    // chrome, so this only ever widens what fits.
+    const maxActivityLen = Math.max(0, w - 8);
+    const headingColor = hasActive ? "accent" : "dim";
+    const headingIcon = hasActive ? "•" : "○";
+
+    // Main Agent heading — selection index 0. Selected = selectedBg highlight.
+    const mainSelected = this.selectionActive && this.selectedIndex === 0;
+    const mainLabel = mainSelected
+      ? highlightSelected(theme, "Main Agent")
+      : theme.fg(headingColor, theme.bold("Main Agent"));
+    const lines: string[] = [truncate(theme.fg(headingColor, headingIcon) + " " + mainLabel)];
+
+    // Each roster agent's row(s), with its selection index (1..N). A running
+    // agent is two lines (header + activity); finished is one.
+    const items: string[][] = roster.map((a, i) => this.renderAgentRows(a, i + 1, theme, truncate, maxActivityLen));
+
+    // Queued agents collapse into one non-navigable summary line.
     const queuedLine = queued.length > 0
       ? truncate(theme.fg("dim", "├─") + ` ${theme.fg("muted", "◦")} ${theme.fg("dim", `${queued.length} queued`)}`)
       : undefined;
 
     // Assemble with overflow cap (heading + overflow indicator = 2 reserved lines).
     const maxBody = MAX_WIDGET_LINES - 1; // heading takes 1 line
-    const totalBody = finishedLines.length + runningLines.length * 2 + (queuedLine ? 1 : 0);
-
-    const lines: string[] = [truncate(theme.fg(headingColor, headingIcon) + " " + theme.fg(headingColor, "Agents"))];
+    const queuedReserve = queuedLine ? 1 : 0;
+    const totalBody = items.reduce((n, it) => n + it.length, 0) + queuedReserve;
 
     if (totalBody <= maxBody) {
-      // Everything fits — add all lines and fix up connectors for the last item.
-      lines.push(...finishedLines);
-      for (const pair of runningLines) lines.push(...pair);
+      // Everything fits — add all rows and close the tree on the last branch.
+      for (const it of items) lines.push(...it);
       if (queuedLine) lines.push(queuedLine);
-
-      // Fix last connector: swap ├─ → └─ and │ → space for activity lines.
-      if (lines.length > 1) {
-        const last = lines.length - 1;
-        lines[last] = lines[last].replace("├─", "└─");
-        // If last item is a running agent activity line, fix indent of that line
-        // and fix the header line above it.
-        if (runningLines.length > 0 && !queuedLine) {
-          // The last two lines are the last running agent's header + activity.
-          if (last >= 2) {
-            lines[last - 1] = lines[last - 1].replace("├─", "└─");
-            lines[last] = lines[last].replace("│  ", "   ");
-          }
-        }
-      }
+      this.closeTree(lines, queuedLine ? undefined : items[items.length - 1]);
     } else {
-      // Overflow — prioritize: running > queued > finished.
-      // Reserve 1 line for overflow indicator.
-      let budget = maxBody - 1;
-      let hiddenRunning = 0;
-      let hiddenFinished = 0;
-
-      // Reserve the queued line's row up front. It is a single summary of N
-      // waiting agents, so it cannot be folded into the "+N more" count (which
-      // is denominated in agents) without either under-reporting it as 1 or
-      // inflating the total with agents that were never getting their own rows.
-      // Reserving costs at most one running agent — which IS counted below —
-      // and makes the drop unreachable. It matters most exactly when it used to
-      // vanish: the pool is saturated and the queue is what the user needs to see.
-      const queuedReserve = queuedLine ? 1 : 0;
-      budget -= queuedReserve;
-
-      // 1. Running agents (2 lines each)
-      for (const pair of runningLines) {
-        if (budget >= 2) {
-          lines.push(...pair);
-          budget -= 2;
-        } else {
-          hiddenRunning++;
+      // Overflow — the queued summary is reserved (always shown); the roster
+      // fills the rest in startedAt order. Reserve 1 line for the overflow
+      // indicator. When navigating, the window scrolls to keep the selected row
+      // on screen, so the highlight never lands on a row that isn't drawn.
+      let budget = maxBody - queuedReserve - 1;
+      const selIdx = this.selectionActive && this.selectedIndex > 0
+        ? Math.min(this.selectedIndex - 1, items.length - 1)
+        : -1;
+      // How many rows fit starting at `from`.
+      const fitFrom = (from: number): number => {
+        let used = 0;
+        let count = 0;
+        for (let i = from; i < items.length; i++) {
+          if (used + items[i].length <= budget) { used += items[i].length; count++; }
+          else break;
         }
-      }
-
-      // 2. Queued line (always fits — its row was reserved above)
-      if (queuedLine) {
-        budget += queuedReserve;
-        lines.push(queuedLine);
-        budget--;
-      }
-
-      // 3. Finished agents
-      for (const fl of finishedLines) {
-        if (budget >= 1) {
-          lines.push(fl);
-          budget--;
-        } else {
-          hiddenFinished++;
+        return count;
+      };
+      let start = 0;
+      let shown = fitFrom(0);
+      if (selIdx >= shown) {
+        // The selected row fell below the top-filled window. Anchor upward from
+        // the selected row instead: include it first, then pull in as many
+        // earlier rows as the budget allows. Mixed row heights (a 2-line running
+        // agent vs a 1-line finished one) make a head-based `selIdx - shown + 1`
+        // unreliable — it can still land the selected row outside the window.
+        let used = 0;
+        start = selIdx;
+        for (let i = selIdx; i >= 0; i--) {
+          if (used + items[i].length <= budget) { used += items[i].length; start = i; }
+          else break;
         }
+        shown = fitFrom(start);
       }
+      for (let i = start; i < start + shown; i++) lines.push(...items[i]);
+      if (queuedLine) lines.push(queuedLine);
+      this.closeTree(lines, queuedLine ? undefined : items[start + shown - 1]);
 
-      // Overflow summary
+      // Overflow summary — count the roster agents that didn't render (above
+      // and below the window) by status. Queued is never here: its reserved
+      // summary line always renders, so it is never dropped.
+      const dropped = roster.filter((_, i) => i < start || i >= start + shown);
+      const droppedRunning = dropped.filter(a => a.status === "running").length;
+      const droppedFinished = dropped.length - droppedRunning;
       const overflowParts: string[] = [];
-      if (hiddenRunning > 0) overflowParts.push(`${hiddenRunning} running`);
-      if (hiddenFinished > 0) overflowParts.push(`${hiddenFinished} finished`);
+      if (droppedRunning > 0) overflowParts.push(`${droppedRunning} running`);
+      if (droppedFinished > 0) overflowParts.push(`${droppedFinished} finished`);
       const overflowText = overflowParts.join(", ");
-      lines.push(truncate(theme.fg("dim", "└─") + ` ${theme.fg("dim", `+${hiddenRunning + hiddenFinished} more (${overflowText})`)}`)
-      );
+      lines.push(truncate(theme.fg("dim", "╰─") + ` ${theme.fg("dim", `+${dropped.length} more (${overflowText})`)}`));
     }
 
     return lines;
+  }
+
+  /**
+   * Close the tree on the last rendered branch: swap its `├─` for `╰─`, and if
+   * the branch is a running agent's header + activity, drop the activity line's
+   * `│` rail. `lastItem` is undefined when a queued summary line is last — that
+   * line is a single row and is closed directly.
+   */
+  private closeTree(lines: string[], lastItem: string[] | undefined): void {
+    if (lines.length < 2) return;
+    const last = lines.length - 1;
+    if (lastItem && lastItem.length === 2) {
+      lines[last - 1] = lines[last - 1].replace("├─", "╰─");
+      lines[last] = lines[last].replace("│  ", "   ");
+    } else {
+      lines[last] = lines[last].replace("├─", "╰─");
+    }
   }
 
   /** Force an immediate widget update. */
@@ -619,7 +768,8 @@ export class AgentWidget {
       this.lastStatusText = newStatusText;
     }
 
-    this.widgetFrame++;
+    // Spinner frame is time-derived at render (Date.now()/80), not a counter —
+    // per-delta update() calls must not spin it at token speed.
 
     // Register widget callback once; subsequent updates use requestRender()
     // which re-invokes render() without replacing the component (avoids layout thrashing).

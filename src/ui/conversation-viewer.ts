@@ -169,6 +169,17 @@ export class ConversationViewer implements Component {
   private composer: Input | undefined;
   /** Resolved once: pi's Markdown theme is fixed for the life of the process. */
   private readonly markdownTheme: MarkdownTheme;
+  /**
+   * Drives live redraws of streaming output (`thinking_delta`, response text).
+   *
+   * The session `subscribe` callback only fires on committed session events;
+   * per-token activity (`activity.responseText` / `thinkingText`, rendered in the
+   * streaming indicator) mutates in place and fires nothing, so without this the
+   * overlay only repaints on a keypress. Same cadence as the widget's timer.
+   * Only ticks while the agent is running so a finished session costs nothing.
+   * `unref`'d so a stray timer can't hold the process open (matters in tests).
+   */
+  private renderTimer: ReturnType<typeof setInterval> | undefined;
   /** Set by the `m` key. Wins over the setting so `m` works without a persist hook. */
   private markdownModeOverride: ViewerMarkdownMode | undefined;
   /** Set by the `r` key; wins over the persisted setting for this viewer. */
@@ -222,6 +233,10 @@ export class ConversationViewer implements Component {
       if (this.closed) return;
       this.tui.requestRender();
     });
+    this.renderTimer = setInterval(() => {
+      if (!this.closed && this.record.status === "running") this.tui.requestRender();
+    }, 80);
+    this.renderTimer?.unref?.();
   }
 
   handleInput(data: string): void {
@@ -516,6 +531,10 @@ export class ConversationViewer implements Component {
 
   dispose(): void {
     this.closed = true;
+    if (this.renderTimer) {
+      clearInterval(this.renderTimer);
+      this.renderTimer = undefined;
+    }
     if (this.unsubscribe) {
       this.unsubscribe();
       this.unsubscribe = undefined;
@@ -647,7 +666,10 @@ export class ConversationViewer implements Component {
 
     // Streaming indicator for running agents
     if (this.record.status === "running" && this.activity) {
-      const act = describeActivity(this.activity.activeTools, this.activity.responseText);
+      // Cap the streamed line to this viewer's content width (minus the "▍ "
+      // marker and a little slack) rather than the widget's default 60 chars,
+      // so wide terminals show reasoning without clipping it mid-stream.
+      const act = describeActivity(this.activity.activeTools, this.activity.responseText, this.activity.thinkingText, Math.max(40, width - 4));
       lines.push("");
       lines.push(truncateToWidth(th.fg("accent", "▍ ") + th.fg("dim", act), width));
     }
