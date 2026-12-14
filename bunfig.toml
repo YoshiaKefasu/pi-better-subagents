@@ -13,3 +13,14 @@
 # test/perf/spawn-invariants.perf.test.ts until killed. With --parallel=1 the whole
 # suite completes in ~96s (2388 pass / 10 skip / 34 pre-existing fail — identical
 # failures under vitest, so none are caused by the Bun migration).
+
+# Test isolation for the early-return gate. Loading test/setup-env.ts before every
+# test file sets SUBAGENTS_EARLY_RETURN_DISABLED=1, so a bare `bun test <file>`
+# (no package.json script, no CLI env) never picks up the developer's real
+# ~/.pi/agent/subagents.json `systemOne` block and fire unmocked System 1 HTTP +
+# unmoched resumes. Tests that exercise the gate itself re-enable it explicitly in
+# their beforeEach via setEarlyReturnDetectionEnabled(true).
+# Mirrors the `SUBAGENTS_EARLY_RETURN_DISABLED=1` prefix on the package.json test
+# scripts (belt and suspenders; both set the same value, so they don't conflict).
+[test]
+preload = ["./test/setup-env.ts"]

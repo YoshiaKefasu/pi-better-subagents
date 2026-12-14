@@ -613,12 +613,12 @@ When on, each subagent spawn's effective model is validated against pi's own `en
 
 ## Persistent Settings
 
-Runtime tuning values set via `/agents` → Settings (max concurrency, default max turns, grace turns, nested depth, fallback agent, default join mode, scheduling on/off, scope models on/off, disable defaults on/off, strict agent files on/off, agent mentions on/off, output transcript on/off, tool description full/compact/custom, widget all/background/off, usage reporting on/off, cost display on/off, model display on/off, viewer markdown off/assistant/all) persist across pi restarts. Two files, merged on load:
+Runtime tuning values set via `/agents` → Settings (max concurrency, default max turns, grace turns, nested depth, fallback agent, default join mode, scheduling on/off, scope models on/off, disable defaults on/off, strict agent files on/off, [git protection](#git-protection) on/off, agent mentions on/off, output transcript on/off, tool description full/compact/custom, widget all/background/off, usage reporting on/off, cost display on/off, model display on/off, viewer markdown off/assistant/all) persist across pi restarts. Two files, merged on load:
 
 - **Global:** `~/.pi/agent/subagents.json` — your machine-wide defaults. Edit by hand; the `/agents` menu never writes here.
 - **Project:** `<cwd>/.pi/subagents.json` — per-project overrides. Written by `/agents` → Settings.
 
-**Precedence:** project overrides global on any field present in both. Missing fields fall back to the hardcoded defaults (max concurrency `10`, default max turns unlimited, grace turns `5`, nested depth `2`, join mode `smart`, defaults enabled).
+**Precedence:** project overrides global on any field present in both. Missing fields fall back to the hardcoded defaults (max concurrency `10`, default max turns unlimited, grace turns `5`, nested depth `2`, join mode `smart`, defaults enabled, [git protection](#git-protection) on).
 
 **Nested depth** (`maxSubagentDepth`, default `2`): the hard ceiling on [nested delegation](#nested-subagents), counted from the main session (main = 0, its subagents = 1). `0` or `1` disables nesting project-wide regardless of any agent's `allowed_subagents`. Read when a subagent session is built, so a change applies to agents started after it.
 
@@ -1011,6 +1011,27 @@ disallowed_tools: write, edit
 ```
 
 This is useful for creating agents that inherit extension tools but should not have write access.
+
+## Git Protection
+
+Subagents cannot write the repository through the shell. `git` calls made with the `bash` or `powershell` tool are parsed out of the command line — including behind `&&`, `||`, `;`, pipes, newlines, subshells, command substitution and shell wrappers (`bash -c "…"`, `powershell -Command "…"`, `cmd /c "…"`) — and only reads run:
+
+```text
+allowed   status, diff, log, show, rev-parse, describe
+          branch (-v/-a/-l/--list/--contains/… only), remote (-v/show/get-url),
+          tag (-l/--list/--contains/… only)
+refused   everything else: commit, push, pull, fetch, reset, restore, checkout,
+          switch, stash, clean, rebase, merge, cherry-pick, revert, rm, mv, add,
+          tag/remote/branch creation and deletion, config, gc, worktree, …
+```
+
+A refused call returns `【⚠️git操作ブロック】…` as the tool result, so the agent sees why and can pick a read-only alternative (`git status` instead of `git checkout -- .`). Mentions of git in a command that does not run it — `grep git README.md`, `echo "git commit"` — pass through: the check is on the command word of each segment, not on a substring.
+
+It exists because an agent that "cleans up after itself" with `git stash` or `git reset --hard` destroys uncommitted work nothing in its transcript can restore, and `git commit`/`git push` writes history the user owns. Set `gitProtectionEnabled` to `false` in `subagents.json` (or `/agents` → Settings → Git protection) to lift it. Applied live: the guard is installed when a subagent session is built, so a change affects agents started after it. The main session is never guarded, and this is an accident boundary rather than a sandbox — a script file or an encoded command can still route around it.
+
+Resuming a worktree-isolated agent rebuilds its worktree first (detached on the branch the previous run committed to, or on `HEAD` when it ended clean). Cleanup deletes the directory on completion while the session keeps pointing at that path, so without the rebuild a resumed agent would write into nothing and its work would be discarded. This happens in `AgentManager.resume`, so every route (top-level, `steer_subagent`, nested delegation, workflows, early-return auto-steer) gets it. If the worktree cannot be rebuilt, the resume fails with an explanation instead of writing into a dead path.
+
+When you do want one specific write, pass `allowGit: true` (optional, default `false`) to the `Agent` tool (spawn or `resume`) or to `steer_subagent`. The refusal the agent received is then lifted for **exactly one** blocked git call: ordinary reads in between do not consume the allowance, and the guard closes again afterwards, so a single request cannot become a session-wide bypass. This is the supported way to say "commit that" or "check out that file" without turning git protection off for the whole project.
 
 ## Architecture
 

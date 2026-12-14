@@ -36,7 +36,7 @@ import { existsSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AgentManager } from "../agent-manager.js";
 import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
-import { resolveModelWithFrontmatterFallbacks } from "../invocation-config.js";
+import { buildResolvedModelAndFallbacks, resolveChainModel } from "../invocation-config.js";
 import { parseModelChain } from "../model-fallback-chain.js";
 import { resolveModel } from "../model-resolver.js";
 import { checkModelScope } from "../model-scope.js";
@@ -209,18 +209,16 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
       const config = getAgentConfig(dispatch.type);
       const modelInput = request.model ?? config?.model;
       if (modelInput !== undefined) {
-        const chain = parseModelChain(modelInput);
-        const resolved = resolveModel(chain[0] ?? modelInput, ctx.modelRegistry);
-        if (typeof resolved === "string") {
-          // request.model と frontmatter 由来のどちらでも、指定モデルが解決不能なら
-          // 親モデルへ黙ってフォールバックせず明示エラーを返す（#2564 の素通り防止）。
-          return { ok: false, error: resolved };
-        } else {
-          model = resolved;
-          // request.model 指定時も frontmatter 連鎖を重複排除して連結
-          // （Agent ツール / nested と同一動作。パイプライン整合性 #2211）。
-          modelFallbacks = resolveModelWithFrontmatterFallbacks(modelInput, config?.model);
+        // 連鎖（カンマ区切り）を先頭から順に解決し、最初に登録済みのモデルを採用する。
+        // 連鎖全体が失敗した場合のみ明示エラーを返す（#2564 の素通り防止は残す）。
+        const chainResolved = resolveChainModel(modelInput, ctx.modelRegistry);
+        if (chainResolved === undefined) {
+          const chainHead = parseModelChain(modelInput)[0] ?? modelInput;
+          return { ok: false, error: resolveModel(chainHead, ctx.modelRegistry) };
         }
+        const built = buildResolvedModelAndFallbacks(chainResolved, modelInput, config?.model);
+        model = built.model;
+        modelFallbacks = built.fallbacks;
       }
 
       // Same scopeModels policy as the Agent tool and the nested delegation
