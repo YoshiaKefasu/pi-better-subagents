@@ -24,15 +24,16 @@ import { runInChildSessionContext } from "./child-context.js";
 import { buildParentContext, extractText } from "./context.js";
 import { DEFAULT_AGENTS } from "./default-agents.js";
 import { detectEnv } from "./env.js";
+import { grantGitAllowance, installGitGuard } from "./git-guard.js";
 import { buildLoopTerminationReport, consumeLoopTermination, installLoopGuard } from "./loop-guard.js";
 import { buildMemoryBlock, buildReadOnlyMemoryBlock } from "./memory.js";
 import { classifyRetryFailure, isAuthUnavailable, isFreeTierError, isUpstreamUnreachableError, isUsageLimitError, parseModelChain, parseRetryDelaySeconds } from "./model-fallback-chain.js";
 import { describeModel, resolveModel } from "./model-resolver.js";
-import { buildTodoNudgePrompt, createNestedTodoTool, getUnfinishedTodos, NESTED_TODO_TOOL_NAME, peekNestedTodos, resolveNestedTodoKey } from "./nested-todos.js";
+import { createNestedTodoTool, NESTED_TODO_TOOL_NAME, peekNestedTodos, resolveNestedTodoKey } from "./nested-todos.js";
 import { createNestedSubagentTools, getMaxSubagentDepth, type NestedAgentManager } from "./nested-tools.js";
 import { buildProjectMemoryBlock } from "./project-memory.js";
 import { buildAgentPrompt, type PromptExtras } from "./prompts.js";
-import { isLoopDetectionEnabled } from "./settings.js";
+import { isGitProtectionEnabled, isLoopDetectionEnabled } from "./settings.js";
 import { preloadSkills } from "./skill-loader.js";
 import { createStructuredCapture, createStructuredOutputTool, structuredRetryPrompt } from "./structured-output.js";
 import { getThoughtLoopGuard, resetThoughtLoopGuard, THOUGHT_LOOP_KICK_PROMPT, ThoughtLoopExhaustedError } from "./thought-loop-guard.js";
@@ -383,12 +384,6 @@ export function getGraceTurns(): number { return graceTurns; }
 export function setGraceTurns(n: number): void { graceTurns = Math.max(1, n); }
 
 /**
- * 未完了 ToDo を残したまま終わろうとした子エージェントへ送るリマインドの上限。
- * 無限ループ防止（同一セッションへの再送はこの回数まで）。
- */
-export const MAX_TODO_NUDGES = 5;
-
-/**
  * サーバー要求 retry-delay（30分以内）時の自前待機。サーバーの指示時間は使わず
  * 専用定数で即時再送する（OWN_RETRY_BASE_MS = 0：待機なし即時再送）。stream用
  * subagents-retry の baseDelayMs とは独立。最大3回 — 超えたらフォールバックへ。
@@ -426,11 +421,12 @@ function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
  * Try to find the right model for an agent type.
  * Priority: explicit option > config.model > parent model.
  *
- * `configModel` が指定されているのに解決できなかった場合は `parentModel` へは
- * 逃げず `undefined` を返す。フロントマター `model:` はそのエージェントの意図
- * （例: Explore の haiku）を表すため、解決不能なら親モデルで黙って走らせるの
- * ではなく、呼び出し側（runAgent）にエラーとして扱わせる。`configModel` が無い
- * 場合のみ親モデルへフォールバックする。
+ * `configModel` にカンマ連鎖がある場合、先頭から順に走査し、最初に登録済みの
+ * モデルを返す（先頭が未登録でも後続が使えるなら即死させないため）。全員
+ * 解決不能な場合は `parentModel` へは逃げず `undefined` を返す。フロントマター
+ * `model:` はそのエージェントの意図を表すため、解決不能なら黙って親モデルで
+ * 走らせるのではなく、呼び出し側（runAgent）にエラーとして扱わせる。
+ * `configModel` が無い場合のみ親モデルへフォールバックする。
  */
 export function resolveDefaultModel(
   parentModel: Model<any> | undefined,
@@ -438,26 +434,26 @@ export function resolveDefaultModel(
   configModel?: string,
 ): Model<any> | undefined {
   if (configModel) {
-    // カンマ連鎖の指定時は先頭のみ解決する。フォールバック先は実行時
-    // （runAgent のプロンプトループ）に遅延解決させるため、ここでは触らない。
-    const head = parseModelChain(configModel)[0] ?? configModel;
-    const slashIdx = head.indexOf("/");
-    if (slashIdx !== -1) {
+    // 連鎖（カンマ区切り）を先頭から順に走査し、最初に利用可能なモデルを返す。
+    // フォールバック先は runAgent のプロンプトループで遅延解決されるが、ここでは
+    // 「先頭が未登録でも即死させない」ことが主眼のため、登録済みモデルを採用する。
+    const chain = parseModelChain(configModel);
+    const available = registry.getAvailable?.();
+    const availableKeys = available
+      ? new Set(available.map((m: any) => `${m.provider}/${m.id}`))
+      : undefined;
+    const isAvailable = (p: string, id: string) =>
+      !availableKeys || availableKeys.has(`${p}/${id}`);
+
+    for (const head of chain) {
+      const slashIdx = head.indexOf("/");
+      if (slashIdx === -1) continue;
       const provider = head.slice(0, slashIdx);
       const modelId = head.slice(slashIdx + 1);
-
-      // Build a set of available model keys for fast lookup
-      const available = registry.getAvailable?.();
-      const availableKeys = available
-        ? new Set(available.map((m: any) => `${m.provider}/${m.id}`))
-        : undefined;
-      const isAvailable = (p: string, id: string) =>
-        !availableKeys || availableKeys.has(`${p}/${id}`);
-
       const found = registry.find(provider, modelId);
       if (found && isAvailable(provider, modelId)) return found;
     }
-    // configModel を解決できなかった — 親モデルへ逃げない（呼び出し側でエラー化）。
+    // 連鎖全体を解決できなかった — 親モデルへ逃げない（呼び出し側でエラー化）。
     return undefined;
   }
 
@@ -567,6 +563,15 @@ export interface RunOptions {
    * bare "thinking…").
    */
   onThinkingDelta?: (delta: string, fullText: string) => void;
+  /**
+   * Open the git guard for one blocked call in this run.
+   *
+   * The caller passes `allowGit: true` when it explicitly wants the agent to
+   * perform a git write (a commit, a targeted checkout) that the guard would
+   * otherwise refuse. One-shot: the next blocked git call passes and the guard
+   * closes again, so a single request cannot become a session-wide bypass.
+   */
+  allowGitOnce?: boolean;
   onSessionCreated?: (session: AgentSession) => void;
   /**
    * Called with the shared {@link LiveProgress} object on each relevant session
@@ -616,6 +621,15 @@ export interface RunResult {
   aborted: boolean;
   /** True if the agent was steered to wrap up (hit soft turn limit) but finished in time. */
   steered: boolean;
+  /**
+   * Boundary of THIS invocation's own output: the message count captured before
+   * the prompt was sent. The early-return gate reads it as `startIndex` so an
+   * empty final turn is only attributed to the CURRENT turn — without it a
+   * resume that committed no new assistant would be judged against a stale
+   * empty turn from a previous one (see {@link getLastAssistantText}, same
+   * #144-shaped boundary contract).
+   */
+  startLen: number;
   /**
    * A failure message for the run's FINAL assistant turn, when that turn failed:
    * a provider error (stopReason "error"), or a "length" stop that produced no
@@ -1266,8 +1280,6 @@ export async function runAgent(
   const pendingFallbacks: string[] = [...(options.modelFallbacks ?? []), ...configChain.slice(1)];
   // フォールバック発動のたびに1行ずつ残す透過性メモ（モデル X→Y の切替記録）。
   const modelSwitchNotes: string[] = [];
-  // ToDo リマインド送出のたびに1行ずつ残す透過性メモ（親から確認できるよう応答末尾に付与）。
-  const todoNudgeNotes: string[] = [];
 
   // Resolve thinking level: explicit option > agent config > undefined (inherit)
   const thinkingLevel = options.thinkingLevel ?? agentConfig?.thinking;
@@ -1563,6 +1575,15 @@ export async function runAgent(
   // ループ検知: installExtensionToolScope の外側に置き、その beforeToolCall（inScope
   // チェック）に先に委譲する。prior が block した呼び出しは数えない（スコープ外
   // 拒否をループと誤認しないため）。`extensions: false` でも効くようこの位置に置く。
+  // git 変更・破壊操作ガード: サブエージェントの bash / powershell から `git commit`,
+  // `git reset --hard`, `git checkout .` 等を実行させない（読み取りのみ許可）。
+  // installLoopGuard より先に置く = このガードがループ検知の prior になる。ループ検知は
+  // 「prior がブロックした呼び出しは数えない」ので、git ブロックの連続がループ誤検知
+  // （=強制終了）に化けない。親セッションは runAgent を通らないので影響しない。
+  installGitGuard(session, isGitProtectionEnabled());
+  // 呼び出し側が allowGit: true を明示した時だけ、次の 1 回の git 書き込みを許可する。
+  // 既定 false なので従来の挙動（読み取りのみ許可）は一切変わらない。
+  grantGitAllowance(session, options.allowGitOnce);
   installLoopGuard(session, isLoopDetectionEnabled());
   // 思考ループ検知: `thinking_delta` が同じフレーズを 4 回反復したら abort して
   // "KISS…進めなさい" を再送する。loop-guard（ツール呼び出し用）と責務を分離した
@@ -1694,8 +1715,6 @@ export async function runAgent(
   // FreeTierError（無料枠IP制限）の同一モデル VPN 回転待ちリトライ回数。
   // モデル切替成功時にリセットする（ownRetryCount と同様、モデルごとに3回）。
   let freeTierRetryCount = 0;
-  // 未完了 ToDo リマインドの送出回数（MAX_TODO_NUDGES で上限）。
-  let todoNudgeCount = 0;
   // nested セッションの ToDo/ask_user 保持キー（handle ?? id）。ask_user の
   // 待機状態も同じキーで引くため、ループの外で一度だけ解決する。
   const nestedRecordForKey = options.nestedRuntime
@@ -1817,10 +1836,9 @@ export async function runAgent(
         lastThrown = new Error(failure);
       }
 
-      // ask_user 質問待機ゲート（structured 再送・ToDo リマインドより前に置く）。
-      // 子が親へ質問中のときは、リマインドで「早帰り」と誤判定して作業を
-      // 続行させるわけにはいかない — 未完了 ToDo があってもナッジをスキップし、
-      // 回答を待つ。回答は steer_subagent 経由で待機 Promise に届き、
+      // ask_user 質問待機ゲート（structured 再送より前に置く）。
+      // 子が親へ質問中のときは結果を確定させず、回答を待つ。
+      // 回答は steer_subagent 経由で待機 Promise に届き、
       // そのまま次ターンのプロンプトとして再開する。
       if (
         failure === undefined &&
@@ -1849,25 +1867,6 @@ export async function runAgent(
         structuredRetried = true;
         promptToSend = structuredRetryPrompt(structuredCapture);
         continue;
-      }
-      // 未完了 ToDo を残したまま終わろうとした子エージェントは同一セッションで続行させる。
-      // structuredOutput リトライの後、通常 break の直前（成功時のみ・中断時は送らない）。
-      // 質問待機中は上のゲートで answer を待つため、ここには来ない。
-      if (
-        failure === undefined &&
-        options.nestedRuntime &&
-        nestedTodoKey !== undefined &&
-        !softLimitReached &&
-        !aborted && options.signal?.aborted !== true &&
-        todoNudgeCount < MAX_TODO_NUDGES
-      ) {
-        const unfinished = getUnfinishedTodos(nestedTodoKey);
-        if (unfinished.length > 0) {
-          todoNudgeCount++;
-          promptToSend = buildTodoNudgePrompt(unfinished);
-          todoNudgeNotes.push(`未完了 ToDo が ${unfinished.length} 件残っていたため、作業の続行をリマインドしました（${todoNudgeCount}/${MAX_TODO_NUDGES} 回目）。`);
-          continue;
-        }
       }
       if (failure === undefined) break; // 成功
       // 中断後の切替は行わない（abort 後に別モデルで仕事を始めてはならない）。
@@ -1986,7 +1985,7 @@ export async function runAgent(
   }
 
   const baseText = collector.getText().trim() || getLastAssistantText(session, startLen);
-  const transparencyNotes = [...modelSwitchNotes, ...todoNudgeNotes];
+  const transparencyNotes = modelSwitchNotes;
   // ループ強制終了時は報告文をそのまま親への応答本文にする（進捗を伝えるため）。
   const responseText = loopTerminationReport !== undefined
     ? loopTerminationReport
@@ -2006,6 +2005,7 @@ export async function runAgent(
     session,
     aborted,
     steered: softLimitReached,
+    startLen,
     // ループ内の failure を優先する：切替時の遅延解決エラー等は最終ターンに
     // 記録されないため、再計算だけでは失われる。成功時は undefined なので
     // 従来通り再計算（＋構造化失敗）が効く。
@@ -2038,7 +2038,7 @@ export async function resumeAgent(
      */
     streamIdleTimeoutMs?: number;
   } = {},
-): Promise<{ text: string; failure?: string }> {
+): Promise<{ text: string; failure?: string; startLen: number }> {
   // Boundary for the history fallback: the session already holds prior turns,
   // so only assistant text produced by THIS resume prompt counts as its output
   // — a failed resume must not surface the previous turn's answer (#144).
@@ -2189,6 +2189,7 @@ export async function resumeAgent(
   return {
     text: collector.getText().trim() || getLastAssistantText(session, startLen),
     failure: finalTurnError(session, startLen),
+    startLen,
   };
 }
 

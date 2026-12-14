@@ -27,24 +27,27 @@ import { deliverAskUserAnswer, isAskUserWaiting } from "./ask-user.js";
 import { inChildSessionContext } from "./child-context.js";
 import { type RpcHandle, registerRpcHandlers } from "./cross-extension-rpc.js";
 import { loadCustomAgents } from "./custom-agents.js";
+import { buildEarlyReturnExhaustedNote, buildEmptyTurnExhaustedNote, bumpEarlyReturnSteers, bumpEmptyTurnSteers, EARLY_RETURN_STEER_PROMPT, EMPTY_TURN_CONSECUTIVE_CAP, EMPTY_TURN_TOTAL_CAP, judgeEarlyReturn, resetEmptyTurnStreak } from "./early-return-guard.js";
+import { grantGitAllowance } from "./git-guard.js";
 import { GroupJoinManager } from "./group-join.js";
-import { applyResumeModel, guardModelLock, isolationParam, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "./invocation-config.js";
+import { applyResumeModel, buildResolvedModelAndFallbacks, guardModelLock, isolationParam, resolveAgentInvocationConfig, resolveChainModel } from "./invocation-config.js";
 import { resetLoopGuard } from "./loop-guard.js";
 import { describeMention, handleBase, isReservedHandle, parseMention, resolveHandleToType, stripAgentPrefix } from "./mention.js";
 import { runMentionClone } from "./mention-clone.js";
 import { parseModelChain } from "./model-fallback-chain.js";
 import { describeModel, type ModelRegistry, resolveModel } from "./model-resolver.js";
 import { checkModelScope, isScopeModelsEnabled, setScopeModelsEnabled } from "./model-scope.js";
-import { buildTodosHeaderBlock, resolveNestedTodoKey } from "./nested-todos.js";
+import { buildTodosHeaderBlock, getUnfinishedTodos, resolveNestedTodoKey } from "./nested-todos.js";
 import { getMaxSubagentDepth, setMaxSubagentDepth } from "./nested-tools.js";
 import { createOutputFilePath, ensureOutputFile, findOutputFile, getOutputTranscriptDefault, materializeSessionFromOutputFile, sessionTaskDir, setOutputTranscriptDefault, streamToOutputFile, writeInitialEntry } from "./output-file.js";
+import { createQuestionComponent, isQuestionNotification } from "./question-box.js";
 import { applyResultRange } from "./result-range.js";
 import { buildRunningProgressBlock } from "./running-progress.js";
 import { SubagentScheduler } from "./schedule.js";
 import { resolveStorePath, ScheduleStore } from "./schedule-store.js";
 import { ARCHIVE_DIR_NAME, archiveAgeMs, archiveSessions, DEFAULT_ARCHIVE_AGE_HOURS, DEFAULT_ARCHIVE_ENABLED, readArchiveConfig } from "./session-archive.js";
 import { readSessionResultFromDisk } from "./session-result.js";
-import { applyAndEmitLoaded, isAllowModelFallback, isLoopDetectionEnabled, loadSettings, type SubagentsSettings, saveAndEmitChanged, setAllowModelFallback, setLoopDetectionEnabled, type ToolDescriptionMode } from "./settings.js";
+import { applyAndEmitLoaded, getEarlyReturnMaxSteers, isAllowModelFallback, isEarlyReturnDetectionEnabled, isGitProtectionEnabled, isLoopDetectionEnabled, loadSettings, type SubagentsSettings, saveAndEmitChanged, setAllowModelFallback, setEarlyReturnDetectionEnabled, setEarlyReturnMaxSteers, setGitProtectionEnabled, setLoopDetectionEnabled, setSystemOneConfig, type ToolDescriptionMode } from "./settings.js";
 import { getStatusNote, partialOutputSuffix } from "./status-note.js";
 import { type AgentConfig, type AgentInvocation, type AgentMentionMode, type AgentRecord, type JoinMode, type NotificationDetails, type ResultDisplayMode, type SubagentType, type ViewerMarkdownMode, type WidgetMode } from "./types.js";
 import { createMentionProvider, mentionRoster, type TypeInfo } from "./ui/agent-mention.js";
@@ -728,6 +731,14 @@ export default function (pi: ExtensionAPI) {
       const d = message.details;
       if (!d) return undefined;
 
+      // ask_user の質問待機中は、エージェント名を左上に置いた角丸ボックスで見せる。
+      // 人間（端末の前のユーザー）が質問を読めないと回答できないため、ここだけ別描画。
+      // それ以外（完了通知）はこの下の従来のカードのまま。
+      if (isQuestionNotification(message)) {
+        const box = createQuestionComponent(message, theme);
+        if (box) return box;
+      }
+
       function renderOne(d: NotificationDetails): string {
         const isError = d.status === "error" || d.status === "stopped" || d.status === "aborted";
         const icon = isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
@@ -905,7 +916,10 @@ export default function (pi: ExtensionAPI) {
     return ctx && typeof ctx.isIdle === "function" ? !ctx.isIdle() : false;
   }
 
-  function scheduleNudge(key: string, send: () => void, delay = NUDGE_HOLD_MS) {
+  /** A scheduled send. Async — the gate may await a System 1 HTTP round-trip. */
+  type NudgeSend = () => void | Promise<void>;
+
+  function scheduleNudge(key: string, send: NudgeSend, delay = NUDGE_HOLD_MS) {
     cancelNudge(key);
     pendingNudges.set(key, setTimeout(() => {
       pendingNudges.delete(key);
@@ -915,8 +929,13 @@ export default function (pi: ExtensionAPI) {
         deferredNudges.set(key, send);
         return;
       }
-      try { send(); } catch { /* ignore stale completion side-effect errors */ }
+      void runNudgeSend(send);
     }, delay));
+  }
+
+  /** Await a (possibly async) send, swallowing stale completion side-effect errors. */
+  async function runNudgeSend(send: NudgeSend): Promise<void> {
+    try { await send(); } catch { /* ignore stale completion side-effect errors */ }
   }
 
   function cancelNudge(key: string) {
@@ -934,7 +953,7 @@ export default function (pi: ExtensionAPI) {
     const entries = [...deferredNudges.values()];
     deferredNudges.clear();
     for (const send of entries) {
-      try { send(); } catch { /* ignore stale completion side-effect errors */ }
+      void runNudgeSend(send);
     }
   }
 
@@ -955,36 +974,280 @@ export default function (pi: ExtensionAPI) {
     }, { deliverAs: "followUp", triggerTurn: true });
   }
 
-  function sendIndividualNudge(record: AgentRecord) {
-    agentActivity.delete(record.id);
-    widget.markFinished(record.id);
-    fleet.onAgentFinished(record.id);
-    scheduleNudge(record.id, () => emitIndividualNudge(record));
-    widget.update();
+  async function sendIndividualNudge(record: AgentRecord) {
+    // 【早帰り判定ゲート】親への完了通知を出す「直前」の門番（仕様図）。
+    // 未完遂の早帰りと判定したら、通知を出さず自動 Steer でターンを継続させる。
+    // ここより前で markFinished / agentActivity.delete をしてしまうと再開後の
+    // 表示が壊れるため、最初に判定する。ゲートが保留した場合は以降の処理を全部飛ばす。
+    //
+    // 呼び出し側が await / .catch なしで呼ぶ fire-and-forget なので、ここで例外を
+    // 全て握り潰す（unhandled rejection で親セッションを巻き込まない）。ゲート内部は
+    // fail-open 契約だが、通知後段（widget / fleet）の例外までは保証しないため、この
+    // 安全網を最後に一枚張る。
+    try {
+      if (await holdNudgeIfEarlyReturn(record)) return;
+
+      agentActivity.delete(record.id);
+      widget.markFinished(record.id);
+      fleet.onAgentFinished(record.id);
+      scheduleNudge(record.id, () => emitIndividualNudge(record));
+      widget.update();
+    } catch (e) {
+      console.error("[subagents] individual nudge failed:", e);
+    }
   }
 
+  /**
+   * 【早帰り判定ゲート】親への完了通知を出す直前に呼ぶ門番。
+   *
+   * 仕様図:
+   *   サブエージェント終わったメッセージ → 親へ通知出す前に
+   *        │
+   *        ▼
+   *   【システムワン判定】これは終わったか？質問・確認か？それとも未完遂の早帰りか？
+   *        ├─ 終わった → そのまま通常の通知を親へ告知（戻り値 false → 呼び出し側が通常通知）
+   *        ├─ 質問・確認 → 未完遂ではない。自動 Steer をスキップし、親へ通知して回答を待つ
+   *        │              （戻り値 false。ask_user 待機中 or System 1 が QUESTION）
+   *        └─ 未完遂  → 親通知を保留し、自動で Steer「進めてください」でターンを継続（戻り値 true）
+   *
+   * 判定はローカルの System 1 分類器（dennou-systemone）に一本化されている — 正規表現
+   * ルールは全廃。安全ガード:
+   *   - System 1 未設定 / 通信失敗 / タイムアウト → fail-open で親へ通知（ハングさせない）。
+   *   - 再送上限 {@link getEarlyReturnMaxSteers}（既定 6 回）を超えたら「早帰り検知（上限到達）」
+   *     として通常通知へフォールスルーする（無限ループ防止）。
+   *   - ユーザー/親の明示中断（aborted / stopped）は判定せず即停止させる。
+   *   - `earlyReturnDetectionEnabled: false` で全体 OFF。
+   *   - セッションが無い/既に動いている/resume 出来ない等は何もせず通知させる。
+   *
+   * 自動続行は `manager.resume(..., { isBackground: true })` で行う。これが新たな
+   * `onComplete` を発火させるため、次回ターンでも同しゲートが再度判定する。
+   *
+   * @returns true なら親への通知は保留された（呼び出し側は何もしない）。false なら通常通知へ進む。
+   */
+  async function holdNudgeIfEarlyReturn(record: AgentRecord): Promise<boolean> {
+    // ユーザー明示停止は判定しない — すぐに停止処理（通知）に回す。
+    // status === "error" も同様に判定しない: 実行自体が失敗した（API エラー・終端エラー
+    // 等）レコードを System 1 が「未完遂」と見誤って自動 Steer で再送すると、失敗した
+    // ランを際限なく焼き直すだけになる。エラーは即座にエラー通知へフォールスルーさせる。
+    if (record.status === "aborted" || record.status === "stopped" || record.status === "error") return false;
+    if (!isEarlyReturnDetectionEnabled()) return false;
+    // セッションが無い＝そもそも resume で続行できない。判定しても Steer 出来ないので通知させる。
+    if (!record.session) return false;
+    // 既に動いている（自動 Steer で再開した直後等）なら何もしない。
+    if (record.status === "running" || record.status === "queued") return false;
+    const maxSteers = getEarlyReturnMaxSteers();
+    const todoKey = resolveNestedTodoKey(record);
+    const unfinished = getUnfinishedTodos(todoKey);
+    // 質問・確認判定（ask_user 待機中）も判定に渡す。質問なら未完遂扱いにしない。
+    const judgement = await judgeEarlyReturn(
+      {
+        // 親が渡した完全プロンプトを優先。description（3-5語のUI概要）だけでは
+        // 「〜書き直します」の作業途中宣言と完成報告を区別する文脈が足りない。
+        instruction: record.prompt || record.description,
+        taskDescription: record.description,
+        agentType: record.type,
+        session: record.session,
+        todos: unfinished,
+        // 現ターン境界: 直近の run/resume が送った prompt 以降のみを最終 assistant の
+        // 探索範囲にする。resume が新たな assistant をコミットせず completed になった
+        // 場合でも、前ターンの古い空 assistant を拾って誤 early-return しない。
+        startIndex: record.runStartLen ?? 0,
+      },
+      isAskUserWaiting(todoKey),
+    );
+    // バケツは 2 つに分かれている:
+    //   - empty-final-turn（本文空＋toolCall無し）: 上流の空応答なので意味的な
+    //     「投げ出し」ではない。System 1 の 6 回予算を消費させず、独立バケツで
+    //     連続 6 回 / 通算 24 回を上限に自動 Steer する。
+    //   - system-one INCOMPLETE: 従来どおり earlyReturnMaxSteers（既定 6）で数える。
+    const isEmptyTurn = judgement.reason === "empty-final-turn";
+
+    // 「空ターンの連続」は、空ターンでないターンが確定した時点で切れる。
+    // System 1 が INCOMPLETE を返したターンは本文あり（または toolCall あり）なので
+    // **空ターンではない** — verdict が early-return でもここで連続を切る。
+    // ここを verdict で判定すると「空3回 → 本文ありINCOMPLETE → 空1回」で streak=4 に
+    // なり、実際には連続していないのに 7 回目で早期打ち切りが発動してしまう。
+    // 通算カウンタは保持する（通算 24 回の絶対上限を効かせるため）。
+    if (!isEmptyTurn) resetEmptyTurnStreak(record);
+
+    if (judgement.verdict !== "early-return") return false;
+
+    // 先に回数を進めてから上限判定する（このパスで自動 Steer を撃てるかを確定させる）。
+    // 「進めた結果が上限以下」のときだけ撃つ。上限を超えるこのパスは自動 Steer せず、
+    // 1 度だけ「早帰り検知（上限到達）」を親通知に載せてフォールスルーする（無限ループ防止）。
+    let count: number;
+    let cap: number;
+    let streak: number | undefined;
+    if (isEmptyTurn) {
+      const budget = bumpEmptyTurnSteers(record);
+      count = budget.count;
+      cap = budget.cap;
+      streak = budget.streak;
+      if (!budget.allowed) {
+        record.emptyTurnSteers = EMPTY_TURN_TOTAL_CAP;
+        if (!record.emptyTurnExhaustedNoted) {
+          record.emptyTurnExhaustedNoted = true;
+          record.result = (record.result ? record.result + "\n\n" : "") +
+            buildEmptyTurnExhaustedNote(count, streak, judgement.detail);
+        }
+        return false;
+      }
+    } else {
+      count = bumpEarlyReturnSteers(record);
+      cap = maxSteers;
+      if (count > cap) {
+        record.earlyReturnSteers = cap;
+        if (!record.earlyReturnExhaustedNoted) {
+          record.earlyReturnExhaustedNoted = true;
+          record.result = (record.result ? record.result + "\n\n" : "") +
+            buildEarlyReturnExhaustedNote(cap, judgement.detail);
+        }
+        return false;
+      }
+    }
+
+    // 未完遂確定：自動 Steer でターンを継続させる（resume 詳細は共通ヘルパー）。
+    resumeEarlyReturnRecord(record, judgement, count, cap, streak);
+    if (currentCtx?.hasUI) {
+      widget.ensureTimer();
+      fleet.ensureTimer();
+      fleet.update();
+    }
+    widget.update();
+    return true;
+  }
+
+  /**
+   * 未完遂と判定した子に自動 Steer を送り、ターンを継続させる（共通コア）。
+   *
+   * 個別通知経路（{@link holdNudgeIfEarlyReturn}）とグループ通知経路（GroupJoinManager の
+   * 送信コールバック）の両方から呼ぶ。cancelNudge / Steer 回数カウント / result 注記 /
+   * resume 発火をここに集約する。
+   *
+   * 先に resume を呼ぶ。manager.resume は「既に動いている（running/queued）」と見なすと
+   * undefined を返して何もしないため、resume を呼ぶ**前**に status を running に
+   * 書き換えてはいけない。completedAt / error / status の書き換えは resume の結果を見てから行う。
+   */
+  function resumeEarlyReturnRecord(
+    record: AgentRecord,
+    judgement: { detail: string },
+    count: number,
+    cap: number,
+    streak?: number,
+  ): void {
+    cancelNudge(record.id);
+    // 空ターンバケツは上限が 2 軸（連続 6 / 通算 24）なので、通算回数を連続上限で
+    // 割った紛らわしい表示にしない。システムワン側は従来どおり count/cap。
+    const progress = streak === undefined
+      ? `自動続行 ${count}/${cap} 回目`
+      : `自動続行 連続 ${streak}/${EMPTY_TURN_CONSECUTIVE_CAP} ・通算 ${count}/${EMPTY_TURN_TOTAL_CAP} 回目`;
+    record.result = (record.result ? record.result + "\n\n" : "") +
+      `【早帰り検知】${judgement.detail}（${progress}）`;
+
+    // グループ参加中の子が resume で再開した場合、group join の保留/部分通知は
+    // emitIndividualNudge の status チェック（running/queued は飛さない）と、
+    // 再開後の onAgentComplete による再登録で自然に収束する。
+
+    // resume が新たな onComplete を発火させる → 次回ターンで同じゲートが再判定する。
+    // resume が即座に失敗した（reject、または undefined = 既に動いている）ときは
+    // 子はもう resume できないので、完了として親へ通知させる。ターミナル状態になった時だけ通知する。
+    // 注意: manager.resume は親起点/ゲート起点を区別せず resetEarlyReturnGate を呼ぶため
+    // カウンタが 0 に戻ってしまう。resume 後に復元しないと上限が効かず無限ループになる。
+    //
+    // 復元は **5 フィールド全部を丸ごとスナップショットで戻す**（KISS）。
+    // 以前は「空ターンなら streak を戻す / system-one なら戻さない」という非対称で、
+    // その非対称が暗黙に「空ターンの連続を切る」副作用を持っていた。今は連続を切る
+    // 判断は holdNudgeIfEarlyReturn の resetEmptyTurnStreak が唯一の意味オーナーなので、
+    // ここは「自動 Steer は親起点の全リセットを取り消す」だけに徹する。
+    const countersBefore = {
+      earlyReturnSteers: record.earlyReturnSteers,
+      earlyReturnExhaustedNoted: record.earlyReturnExhaustedNoted,
+      emptyTurnSteers: record.emptyTurnSteers,
+      emptyTurnStreak: record.emptyTurnStreak,
+      emptyTurnExhaustedNoted: record.emptyTurnExhaustedNoted,
+    };
+    const restoreCounters = () => {
+      record.earlyReturnSteers = countersBefore.earlyReturnSteers;
+      record.earlyReturnExhaustedNoted = countersBefore.earlyReturnExhaustedNoted;
+      record.emptyTurnSteers = countersBefore.emptyTurnSteers;
+      record.emptyTurnStreak = countersBefore.emptyTurnStreak;
+      record.emptyTurnExhaustedNoted = countersBefore.emptyTurnExhaustedNoted;
+    };
+    void manager.resume(record.id, EARLY_RETURN_STEER_PROMPT, undefined, { isBackground: true, preservePrompt: true })
+      .then((resumed) => {
+        restoreCounters();
+        if (resumed) return;
+        if (record.status === "completed" || record.status === "error" || record.status === "aborted" || record.status === "stopped") {
+          record.completedAt ??= Date.now();
+          sendIndividualNudge(record);
+        }
+      })
+      .catch(() => {
+        restoreCounters();
+        if (record.status === "running" || record.status === "queued") return;
+        // resume 自体が失敗した場合は完了として扱う（resume が
+        // record.status = "error" を立てた場合を尊重する）。
+        if (record.status !== "error") record.status = "completed";
+        record.completedAt ??= Date.now();
+        sendIndividualNudge(record);
+      });
+    if (currentCtx?.hasUI) {
+      widget.ensureTimer();
+      fleet.ensureTimer();
+      fleet.update();
+    }
+    widget.update();
+  }
   // ---- Group join manager ----
   const groupJoin = new GroupJoinManager(
     (records, partial) => {
-      for (const r of records) { agentActivity.delete(r.id); widget.markFinished(r.id); fleet.onAgentFinished(r.id); }
-
       const groupKey = `group:${records.map(r => r.id).join(",")}`;
-      scheduleNudge(groupKey, () => {
+      scheduleNudge(groupKey, async () => {
         // Re-check at send time
         const unconsumed = records.filter(
           (r) => !r.resultConsumed && r.status !== "running" && r.status !== "queued",
         );
-        if (unconsumed.length === 0) { widget.update(); return; }
-
-        const notifications = unconsumed.map(r => formatTaskNotification(r, undefined, showCost)).join('\n\n');
+        // 【早帰り判定ゲート】グループ通知経路でも各レコードに門番を通す。
+        // 未完遂（early-return）と判定された子はグループ通知から除外し，自動 Steer で
+        // 継続させる。全件が未完遂ならグループ通知自体を保留する（送信せず終わる）。
+        // 判定は非同期（System 1 への HTTP 問い合わせ）なので順に await する。
+        const heldIds = new Set<string>();
+        const deliverable: AgentRecord[] = [];
+        for (const r of unconsumed) {
+          if (await holdNudgeIfEarlyReturn(r)) heldIds.add(r.id);
+          else deliverable.push(r);
+        }
+        // 通知本文を組む前に activity を読む（後片付けの agentActivity.delete で
+        // turnCount が消えないよう、delete は details 組み立てより後に回す）。
+        const notifications = deliverable.map(r => formatTaskNotification(r, undefined, showCost)).join('\n\n');
         const label = partial
-          ? `${unconsumed.length} agent(s) finished (partial — others still running)`
-          : `${unconsumed.length} agent(s) finished`;
+          ? `${deliverable.length} agent(s) finished (partial — others still running)`
+          : `${deliverable.length} agent(s) finished`;
 
-        const [first, ...rest] = unconsumed;
+        const [first, ...rest] = deliverable;
         const details = buildNotificationDetails(first, 300, agentActivity.get(first.id));
         if (rest.length > 0) {
           details.others = rest.map(r => buildNotificationDetails(r, 300, agentActivity.get(r.id)));
+        }
+
+        // 後片付けは「held（自動 Steer 保留中）以外の全レコード」に及ぶ。旧実装は
+        // deliverable に限定していたため、親がすでに get_subagent_result で読んだ
+        // 未消費外レコード（resultConsumed === true）の完了行がセッション終了まで
+        // widget / fleet / activity に残留するリークになっていた。held は resume で
+        // 再開するので掃除しない（markFinished すると再開後の表示が壊れる）。
+        for (const r of records) {
+          if (heldIds.has(r.id)) continue;
+          agentActivity.delete(r.id);
+          widget.markFinished(r.id);
+          fleet.onAgentFinished(r.id);
+        }
+
+        if (deliverable.length === 0) {
+          // 全件未完遂 → グループ通知は送らない（held の resume が onComplete を発火させ，
+          // そこで個別通知へ回る）。ただし partial でまだ走っている子がいるなら，それらの
+          // 完了を待つ意味で何もしない（groupJoin は一度きりなので，残りは個別経路に乗る）。
+          widget.update();
+          return;
         }
 
         pi.sendMessage<NotificationDetails>({
@@ -1880,7 +2143,7 @@ export default function (pi: ExtensionAPI) {
     ctx: ExtensionContext,
     existing: AgentRecord,
     prompt: string,
-    opts: { outputTranscript: boolean; maxTurns?: number; toolCallId?: string },
+    opts: { outputTranscript: boolean; maxTurns?: number; toolCallId?: string; allowGit?: boolean },
   ): Promise<AgentRecord | undefined> {
     const id = existing.id;
     // 再開前のターン終了通知は古い。保留中の完了 nudge があれば先に消す。ここで
@@ -1907,7 +2170,12 @@ export default function (pi: ExtensionAPI) {
     // A resumed run keeps the same AgentSession instance, so a loop streak
     // accumulated before the pause would block its first call. The model is
     // choosing afresh, not mid-loop — clear the guard so it starts clean.
-    if (existing.session) resetLoopGuard(existing.session);
+    if (existing.session) {
+      resetLoopGuard(existing.session);
+      // The git guard lives on the session, so it outlives the pause. Re-open it
+      // for one call when the caller asked (allowGit: true).
+      grantGitAllowance(existing.session, opts.allowGit);
+    }
 
     const { state: bgState, callbacks: bgCallbacks } = createActivityTracker(opts.maxTurns, () => {
       widget.update();
@@ -2040,7 +2308,11 @@ export default function (pi: ExtensionAPI) {
       setViewerMarkdown,
       setResultDisplay,
       setLoopDetectionEnabled,
+      setGitProtectionEnabled,
       setAllowModelFallback,
+      setEarlyReturnDetectionEnabled,
+      setEarlyReturnMaxSteers,
+      setSystemOneConfig,
     },
     (event, payload) => pi.events.emit(event, payload),
   );
@@ -2097,7 +2369,7 @@ Notes:
 - Parallel work: one message, multiple Agent calls — they run concurrently.
 - Subagents always run in the background: the call returns an agent ID immediately and you are notified when one completes. Never fabricate or predict a pending agent's results — if the user asks before the notification arrives, say it's still running.
 - The result is not shown to the user — summarize it for them. Verify an agent's claimed code changes before reporting work done.
-- resume continues a previous agent by ID; steer_subagent messages a running one.${isolationCompactGuideline}`;
+- resume continues a previous agent by ID; steer_subagent interrupts a running one mid-run, or resumes a finished one with your message as its next instruction.${isolationCompactGuideline}`;
 
   const fullAgentToolDescription = `Launch a new agent to handle complex, multi-step tasks autonomously. Each agent type has specific capabilities and tools available to it.
 
@@ -2121,7 +2393,7 @@ If the target is already known, use a direct tool — \`read\` for a known path,
 - Agents run in the background. The call returns an agent ID immediately and you will be automatically notified when it completes — do NOT sleep, poll, or proactively check on its progress. Continue with other work or respond to the user instead.
 - **Don't race**: after launching an agent, you know nothing about its results. Never fabricate or predict them in any format — not as prose, summary, or structured output. The completion notification arrives in a later turn; it is never something you write yourself. If the user asks before it lands, say the agent is still running — give status, not a guess.
 - Use resume with an agent ID to continue a previous agent's work. A new (non-resume) Agent call starts a fresh agent with no memory of prior runs, so the prompt must be self-contained.
-- Use steer_subagent to send mid-run messages to a running background agent.
+- Use steer_subagent to send a message to a background agent: on a running one it interrupts after the current tool execution, on a finished one (completed/stopped/errored) it resumes the agent in the background with your message as its next instruction.
 - Clearly tell the agent whether you expect it to write code or just to do research (search, file reads, etc.), since it is not aware of the user's intent.
 - If an agent's description says it should be used proactively, try to use it without the user having to ask for it first.
 - Use model to specify a different model (as "provider/modelId", or fuzzy e.g. "haiku", "sonnet").
@@ -2244,6 +2516,13 @@ Terse command-style prompts produce shallow, generic work.
       isolated: Type.Optional(
         Type.Boolean({
           description: "If true, agent gets no extension/MCP tools — only built-in tools.",
+        }),
+      ),
+      allowGit: Type.Optional(
+        Type.Boolean({
+          description:
+            "If true, allow the subagent to run git write/destroy commands that are otherwise blocked " +
+            "(commit, checkout, stash, reset, …). Optional, defaults to false.",
         }),
       ),
       inherit_context: Type.Optional(
@@ -2421,21 +2700,24 @@ Terse command-style prompts produce shallow, generic work.
       let model = ctx.model;
       let modelFallbacks: string[] | undefined;
       if (resolvedConfig.modelInput) {
-        const chain = parseModelChain(resolvedConfig.modelInput);
-        const resolved = resolveModel(chain[0] ?? resolvedConfig.modelInput, ctx.modelRegistry);
-        if (typeof resolved === "string") {
-          // params.model と frontmatter 由来のどちらでも、指定モデルが解決不能なら
-          // 親モデルへ黙ってフォールバックせず明示エラーを返す（#2564 の素通り防止）。
-          return textResult(resolved);
-        } else {
-          model = resolved;
-          // params.model 指定時も frontmatter 連鎖を重複排除して連結
-          // （明示モデルの即死でフォールバック不能にならないため）。
-          modelFallbacks = resolveModelWithFrontmatterFallbacks(
-            resolvedConfig.modelInput,
-            customConfig?.model,
-          );
+        // 連鎖（カンマ区切り）を先頭から順に解決し、最初に登録済みのモデルを採用
+        // する。先頭（params.model / frontmatter 第1モデル）が未登録でも連鎖内の
+        // 後続モデルが登録済みならそれを使う（Model not found での即死を避ける）。
+        // 連鎖全体が失敗した場合のみ、親モデルへの黙ったフォールバックではなく
+        // 明示エラーを返す（#2564 の素通り防止は残す）。
+        const chainResolved = resolveChainModel(resolvedConfig.modelInput, ctx.modelRegistry);
+        if (chainResolved === undefined) {
+          const chainHead = parseModelChain(resolvedConfig.modelInput)[0] ?? resolvedConfig.modelInput;
+          return textResult(resolveModel(chainHead, ctx.modelRegistry));
         }
+        model = chainResolved.resolved;
+        // 採用モデルより後ろの全候補 ＋ frontmatter 連鎖（重複排除）をフォールバック先に。
+        const built = buildResolvedModelAndFallbacks(
+          chainResolved,
+          resolvedConfig.modelInput,
+          customConfig?.model,
+        );
+        modelFallbacks = built.fallbacks;
       }
 
       // allowModelFallback === false で frontmatter がモデルを固定しているなら、
@@ -2730,6 +3012,7 @@ Terse command-style prompts produce shallow, generic work.
             outputTranscript,
             maxTurns: effectiveMaxTurns,
             toolCallId,
+            allowGit: params.allowGit === true,
           });
           if (!record) {
             return textResult(`Failed to resume agent "${params.resume}".`);
@@ -2783,6 +3066,7 @@ Terse command-style prompts produce shallow, generic work.
           isolation,
           invocation: agentInvocation,
           rootSessionId: ctx.sessionManager.getSessionId(),
+          allowGitOnce: params.allowGit === true,
           ...bgCallbacks,
         });
 
@@ -3489,25 +3773,64 @@ Terse command-style prompts produce shallow, generic work.
     name: SUBAGENT_TOOL_NAMES.STEER,
     label: "Steer Agent",
     description:
-      "Send a steering message to a running agent. The message will interrupt the agent after its current tool execution " +
-      "and be injected into its conversation, allowing you to redirect its work mid-run. Only works on running agents. " +
+      "Send a steering message to an agent. On a running agent the message interrupts it after its current tool execution " +
+      "and is injected into its conversation, redirecting its work mid-run. On a finished agent (completed, stopped, or errored) " +
+      "the message becomes its next instruction: the agent resumes in the background and you are notified on completion. " +
       "If the agent is waiting for an answer to an ask_user question, this message is delivered as the answer and the agent resumes.",
     promptSnippet: "Send a steering message to redirect a running background agent",
     parameters: Type.Object({
       agent_id: Type.String({
-        description: "The agent ID to steer (must be currently running). The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`).",
+        description: "The agent ID to steer. The agent's handle also works — its `name` if you gave it one, otherwise its type (`explore`, `explore-2`).",
       }),
       message: Type.String({
         description: "The steering message to send. This will appear as a user message in the agent's conversation.",
       }),
+      allowGit: Type.Optional(
+        Type.Boolean({
+          description:
+            "If true, allow the agent to run the git write/destroy command that was previously blocked. " +
+            "Optional, defaults to false; the allowance covers one tool call.",
+        }),
+      ),
     }),
     execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
       const record = resolveAgentRef(params.agent_id);
       if (!record || !isTopLevelAgent(record)) {
         return textResult(`Agent not found: "${params.agent_id}". It may have been cleaned up.`);
       }
+      if (record.status === "queued") {
+        return textResult(`Agent "${params.agent_id}" is currently queued and waiting to run. Cannot steer a queued agent.`);
+      }
+      // Set the git allowance for every path out of this tool (running steer,
+      // ask_user answer, pending-steer queue, and the resume below): the caller
+      // states its intent once, here. Set semantics — omitting `allowGit`
+      // clears anything the previous run left unconsumed.
+      // The allowance is applied now when the session exists; when it does not,
+      // it rides along with the queued steer (see pendingAllowGit below).
+      if (record.session) grantGitAllowance(record.session, params.allowGit);
       if (record.status !== "running") {
-        return textResult(`Agent "${params.agent_id}" is not running (status: ${record.status}). Cannot steer a non-running agent.`);
+        // 終了済み（completed / stopped / error / aborted）の子にはエラーで弾かず、
+        // 届いたメッセージを新しいターンの指示として背景 resume する。ユーザーは
+        // 動いている子・終わった子を区別せず steer_subagent で追加指示を送れる。
+        if (!record.session) {
+          return textResult(
+            `Agent "${params.agent_id}" is ${record.status} and its session is no longer held, so it cannot be resumed with steer_subagent. ` +
+            `Use the Agent tool with resume: "${record.id}" to reopen it from disk.`,
+          );
+        }
+        cancelNudge(record.id);
+        const resumed = await startBackgroundResume(_ctx, record, params.message, {
+          outputTranscript: false,
+          allowGit: params.allowGit === true,
+        });
+        if (!resumed) {
+          return textResult(`Failed to resume agent "${params.agent_id}" to deliver the steering message.`);
+        }
+        pi.events.emit("subagents:steered", { id: record.id, message: params.message });
+        return textResult(
+          `Steering message sent to agent ${record.id}. The agent has resumed work.` +
+          (resumed.status === "queued" ? " It is queued (concurrency limit) and will start when a slot frees." : ""),
+        );
       }
       // 質問待機中（ask_user）のエージェントへは steer ではなく「回答」として届ける。
       // 待機 Promise を解決して次ターンのプロンプトとして再開させる（session.steer は
@@ -3526,9 +3849,12 @@ Terse command-style prompts produce shallow, generic work.
         }
       }
       if (!record.session) {
-        // Session not ready yet — queue the steer for delivery once initialized
+        // Session not ready yet — queue the steer for delivery once initialized.
+        // The git allowance waits with it: the guard lives on the session, which
+        // does not exist yet, so the flush applies it.
         if (!record.pendingSteers) record.pendingSteers = [];
         record.pendingSteers.push(params.message);
+        record.pendingAllowGit = params.allowGit === true;
         cancelNudge(record.id);
         pi.events.emit("subagents:steered", { id: record.id, message: params.message });
         return textResult(`Steering message queued for agent ${record.id}. It will be delivered once the session initializes.`);
@@ -4193,7 +4519,19 @@ Write the file using the write tool. Only write the file, nothing else.`;
       viewerMarkdown: getViewerMarkdown(),
       resultDisplay: getResultDisplay(),
       loopDetectionEnabled: isLoopDetectionEnabled(),
+      gitProtectionEnabled: isGitProtectionEnabled(),
       allowModelFallback: isAllowModelFallback(),
+      earlyReturnDetectionEnabled: isEarlyReturnDetectionEnabled(),
+      earlyReturnMaxSteers: getEarlyReturnMaxSteers(),
+      // `systemOne` is deliberately NOT mirrored here. It is manual-only config
+      // (hand-edited in subagents.json), and this whole snapshot is written back
+      // to disk on every unrelated UI toggle via `saveAndEmitChanged`. Including
+      // it round-tripped the live config — including the plaintext `apiKey` —
+      // into the *project* file, duplicating a global-only secret per-project
+      // and shadowing the global block. `saveSettings` preserves an on-disk
+      // `systemOne` that the caller omits, so a snapshot without the key leaves
+      // every existing block (global and project) untouched. To change the
+      // classifier config, hand-edit subagents.json.
     } satisfies SubagentsSettings;
   }
 
@@ -4201,8 +4539,12 @@ Write the file using the write tool. Only write the file, nothing else.`;
   // to SubagentsSettings and not mirrored above, this Exclude is non-empty and
   // fails to satisfy `never` — turning a silent settings-erasure bug into a
   // typecheck error. `npm run typecheck` runs in CI.
+  //
+  // `systemOne` is EXCLUDED: it is manual-only config (see the note in
+  // snapshotSettings above) and must never be written by a UI snapshot, so its
+  // absence from the snapshot is correct, not an omission.
   type _NoMissingSettingsKeys =
-    Exclude<keyof SubagentsSettings, keyof ReturnType<typeof snapshotSettings>> extends never
+    Exclude<Exclude<keyof SubagentsSettings, "systemOne">, keyof ReturnType<typeof snapshotSettings>> extends never
       ? true
       : ["snapshotSettings() is missing a SubagentsSettings key"];
   const _settingsSnapshotIsComplete: _NoMissingSettingsKeys = true;
@@ -4292,6 +4634,15 @@ Write the file using the write tool. Only write the file, nothing else.`;
             "Let an agent's model be switched away from the one its frontmatter pins. "
             + "Off makes a frontmatter model a hard lock — spawn/resume refuse a different model.",
           currentValue: isAllowModelFallback() ? "on" : "off",
+          values: ["on", "off"],
+        },
+        {
+          id: "gitProtectionEnabled",
+          label: "Git protection",
+          description:
+            "Block subagent git writes. Only status, diff, log, show, rev-parse, describe and the listing forms of branch/remote/tag run; commit, push, reset, restore, checkout, stash, clean, rebase and merge are refused. "
+            + "Applies to agents started from now on; the main session is never guarded.",
+          currentValue: isGitProtectionEnabled() ? "on" : "off",
           values: ["on", "off"],
         },
         {
@@ -4497,6 +4848,15 @@ Write the file using the write tool. Only write the file, nothing else.`;
           enabled
             ? "Agent model switching allowed"
             : "Agent model switching off — a frontmatter model is now a hard lock",
+        );
+      } else if (id === "gitProtectionEnabled") {
+        const enabled = value === "on";
+        setGitProtectionEnabled(enabled);
+        notifyApplied(
+          ctx,
+          enabled
+            ? "Git protection enabled — subagents may only read the repository"
+            : "Git protection disabled — subagents may now commit, push, reset and checkout",
         );
       } else if (id === "strictAgentFiles") {
         const enabled = value === "on";

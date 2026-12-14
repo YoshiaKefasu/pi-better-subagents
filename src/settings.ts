@@ -7,7 +7,12 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { NO_FALLBACK } from "./agent-types.js";
+import type { SystemOneConfig } from "./early-return-guard.js";
 import type { AgentMentionMode, JoinMode, ResultDisplayMode, ViewerMarkdownMode, WidgetMode } from "./types.js";
+
+/** Per-request timeout sanity range for the System 1 classifier (ms). */
+const SYSTEM_ONE_TIMEOUT_MS_CEILING = 60_000;
+const SYSTEM_ONE_TIMEOUT_MS_FLOOR = 100;
 
 export interface SubagentsSettings {
   maxConcurrent?: number;
@@ -288,6 +293,26 @@ export interface SubagentsSettings {
    */
   loopDetectionEnabled?: boolean;
   /**
+   * Master switch for the subagent git guard. Defaults to `true`.
+   *
+   * When on, each subagent session wraps its `beforeToolCall` with a
+   * {@link installGitGuard} that reads the `command` of every `bash` /
+   * `powershell` call and refuses git writes: `commit`, `push`, `reset`,
+   * `restore`, `checkout`, `stash`, `clean`, `rebase`, `merge`, `rm`, … Only
+   * the read-only whitelist (`status`, `diff`, `log`, `show`, `rev-parse`,
+   * `describe`, and the listing spellings of `branch`/`remote`/`tag`) runs.
+   *
+   * The guard exists because a subagent that "cleans up after itself" with
+   * `git stash` or `git reset --hard` destroys the parent's uncommitted work,
+   * and nothing in the agent's transcript brings it back. Off, a subagent may
+   * write the working tree and history again.
+   *
+   * Applied live — a subagent session installs its guard when it is built, so
+   * toggling this affects agents started after the change. The main session is
+   * never guarded.
+   */
+  gitProtectionEnabled?: boolean;
+  /**
    * Whether an agent's model may be switched away from the one its frontmatter
    * pins. Defaults to `true`. Shown in `/agents → Settings` as "Allow agent
    * switching model".
@@ -305,7 +330,49 @@ export interface SubagentsSettings {
    * `guardModelLock` (invocation-config.ts) on both the spawn and resume paths.
    */
   allowModelFallback?: boolean;
+  /**
+   * Master switch for the subagent "System 1 early-return gate"
+   * (early-return-guard.ts). Defaults to `true`.
+   *
+   * When on, a subagent that finishes is checked — right before its completion
+   * nudge reaches the parent — for three signs of a premature early return: an
+   * unresolved tool error (type / compile / test failure with no fix report
+   * after it), unfinished `subagent_todo` items, or a final message that is
+   * only a work-in-progress declaration ("I'll check …") with no deliverable.
+   * When any sign is present the parent is NOT notified; the agent is instead
+   * resumed in place with a "continue and finish" steer, so the parent is never
+   * bothered by a half-done report.
+   *
+   * Applied live: a subagent already finishing completes with the gate state it
+   * read at that moment. Toggling affects agents that finish after the change.
+   */
+  earlyReturnDetectionEnabled?: boolean;
+  /**
+   * Cap on automatic "continue" steers the early-return gate sends to ONE agent
+   * before giving up and falling through to the parent ("早帰り検知（上限到達）").
+   * Defaults to 6. Guards against a model that would otherwise loop forever on
+   * a task it cannot finish, burning tokens unseen.
+   */
+  earlyReturnMaxSteers?: number;
+  /**
+   * Connection settings for the local System 1 classifier that now owns the
+   * early-return verdict (Jev/Laya-compatible `POST /v1/systemone`). All four
+   * fields are REQUIRED to be user-supplied — none are hardcoded in the
+   * extension, so a missing `endpoint` or `model` simply disables the classifier
+   * and the gate fails OPEN (the agent is notified as a normal completion).
+   *
+   *   - `endpoint`: full URL, e.g. `http://127.0.0.1:1111/v1/systemone`.
+   *   - `model`: classifier model name, e.g. `dennou-systemone`.
+   *   - `apiKey`: bearer token, if the endpoint requires one.
+   *   - `timeoutMs`: per-request timeout (default {@link DEFAULT_SYSTEM_ONE_TIMEOUT_MS}).
+   */
+  systemOne?: SystemOneConfig;
 }
+
+/** User-supplied System 1 classifier connection settings — see {@link SystemOneConfig} (early-return-guard.ts). */
+export type { SystemOneConfig } from "./early-return-guard.js";
+/** System 1 config accessors live on the guard module — re-exported for index.ts convenience. */
+export { getSystemOneConfig, setSystemOneConfig } from "./early-return-guard.js";
 
 export type ToolDescriptionMode = "full" | "compact" | "custom";
 
@@ -335,7 +402,11 @@ export interface SettingsAppliers {
   setViewerMarkdown: (mode: ViewerMarkdownMode) => void;
   setResultDisplay: (mode: ResultDisplayMode) => void;
   setLoopDetectionEnabled: (b: boolean) => void;
+  setGitProtectionEnabled: (b: boolean) => void;
   setAllowModelFallback: (b: boolean) => void;
+  setEarlyReturnDetectionEnabled: (b: boolean) => void;
+  setEarlyReturnMaxSteers: (n: number) => void;
+  setSystemOneConfig: (c: SystemOneConfig | undefined) => void;
 }
 
 /** Emit callback — a subset of `pi.events.emit` to keep helpers testable. */
@@ -357,18 +428,56 @@ const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>
  *
  * Defaults mirror the `SubagentsSettings` docstrings: both on.
  */
+/** 自動 Steer 再送の既定上限。無限ループ防止（設定で上書き可）。実体はここ（settings）。
+ *  旧実装は early-return-guard.ts に置いていたが、settings から参照するため循環 import
+ *  による TDZ エラーになる — 実体をこちらに移し、guard からの import は廃止した。 */
+export const DEFAULT_EARLY_RETURN_MAX_STEERS = 6;
+
 let loopDetectionEnabled = true;
+let gitProtectionEnabled = true;
 let allowModelFallback = true;
+let earlyReturnDetectionEnabled = true;
+let earlyReturnMaxSteers = DEFAULT_EARLY_RETURN_MAX_STEERS;
 
 /** Whether the loop guard blocks repeating tool-call cycles. */
 export function isLoopDetectionEnabled(): boolean { return loopDetectionEnabled; }
 /** Set whether the loop guard is active for subagents started after this. */
 export function setLoopDetectionEnabled(b: boolean): void { loopDetectionEnabled = b; }
 
+/** Whether subagents are blocked from git writes (read-only whitelist only). */
+export function isGitProtectionEnabled(): boolean { return gitProtectionEnabled; }
+/** Set whether the git guard is active for subagents started after this. */
+export function setGitProtectionEnabled(b: boolean): void { gitProtectionEnabled = b; }
+
 /** Whether an agent's frontmatter-pinned model may be switched away from. */
 export function isAllowModelFallback(): boolean { return allowModelFallback; }
 /** Set whether agent model switching is allowed (false = frontmatter model is a hard lock). */
 export function setAllowModelFallback(b: boolean): void { allowModelFallback = b; }
+
+/** Ceiling for the early-return auto-steer cap — anything beyond this is a hand-edit error. */
+const EARLY_RETURN_MAX_STEERS_CEILING = 20;
+
+/** Whether the subagent early-return gate is active.
+ *
+ * `SUBAGENTS_EARLY_RETURN_DISABLED=1` で強制 OFF（設定より優先）。テスト実行時に
+ * 既定 true のゲートが拾えないよう、テスト側はこの環境変数で一律無効化する —
+ * 開発機の実 `~/.pi/agent/subagents.json` にある `systemOne`（実ポート）を拾って
+ * 未モックの resume が走る事故（print-mode / notification-full-result が落ちる）を
+ * 根元で断つ。早帰り挙動自体を試すテストは `setEarlyReturnDetectionEnabled(true)` で
+ * 明示的に立て直す。 */
+export function isEarlyReturnDetectionEnabled(): boolean {
+  if (process.env.SUBAGENTS_EARLY_RETURN_DISABLED === "1") return false;
+  return earlyReturnDetectionEnabled;
+}
+/** Set whether the subagent early-return gate is active for agents finishing after this. */
+export function setEarlyReturnDetectionEnabled(b: boolean): void { earlyReturnDetectionEnabled = b; }
+
+/** Max automatic "continue" steers the early-return gate sends to one agent. */
+export function getEarlyReturnMaxSteers(): number { return earlyReturnMaxSteers; }
+/** Set the early-return auto-steer cap (1..{@link EARLY_RETURN_MAX_STEERS_CEILING}). */
+export function setEarlyReturnMaxSteers(n: number): void {
+  if (Number.isInteger(n) && n >= 1 && n <= EARLY_RETURN_MAX_STEERS_CEILING) earlyReturnMaxSteers = n;
+}
 
 // Sanity ceilings — prevent hand-edited configs from asking for values that
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
@@ -377,6 +486,41 @@ const MAX_CONCURRENT_CEILING = 1024;
 const MAX_TURNS_CEILING = 10_000;
 const GRACE_TURNS_CEILING = 1_000;
 const SUBAGENT_DEPTH_CEILING = 16;
+
+/**
+ * Sanitize the `systemOne` block. Accepts both `apiKey` and `api_key` spellings
+ * (users copying the Magic Context config may use either). Any field that fails
+ * validation is dropped, so a half-configured block simply disables the
+ * classifier and the gate fails open — it never sends a request with a garbage
+ * endpoint or a non-numeric timeout.
+ */
+function sanitizeSystemOne(raw: unknown): SystemOneConfig | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  const out: SystemOneConfig = {};
+  if (typeof r.endpoint === "string" && /^https?:\/\/\S+/.test(r.endpoint.trim())) {
+    out.endpoint = r.endpoint.trim();
+  }
+  if (typeof r.model === "string" && r.model.trim()) out.model = r.model.trim();
+  const key = typeof r.apiKey === "string" && r.apiKey.trim()
+    ? r.apiKey.trim()
+    : typeof r.api_key === "string" && r.api_key.trim()
+    ? r.api_key.trim()
+    : undefined;
+  if (key) out.apiKey = key;
+  if (
+    Number.isInteger(r.timeoutMs) &&
+    (r.timeoutMs as number) >= SYSTEM_ONE_TIMEOUT_MS_FLOOR &&
+    (r.timeoutMs as number) <= SYSTEM_ONE_TIMEOUT_MS_CEILING
+  ) {
+    out.timeoutMs = r.timeoutMs as number;
+  }
+  // An endpoint + model pair is the minimum for the classifier to be usable.
+  // Without either, getSystemOneConfig() still returns the object but the client
+  // refuses to send (fail-open) — keeping the "configured but incomplete" signal
+  // distinguishable from "not configured at all".
+  return out;
+}
 
 /** Drop fields that don't match the expected shape. Silent — garbage becomes absent. */
 function sanitize(raw: unknown): SubagentsSettings {
@@ -469,9 +613,30 @@ function sanitize(raw: unknown): SubagentsSettings {
   if (typeof r.loopDetectionEnabled === "boolean") {
     out.loopDetectionEnabled = r.loopDetectionEnabled;
   }
+  if (typeof r.gitProtectionEnabled === "boolean") {
+    out.gitProtectionEnabled = r.gitProtectionEnabled;
+  }
   if (typeof r.allowModelFallback === "boolean") {
     out.allowModelFallback = r.allowModelFallback;
   }
+  if (typeof r.earlyReturnDetectionEnabled === "boolean") {
+    out.earlyReturnDetectionEnabled = r.earlyReturnDetectionEnabled;
+  }
+  if (
+    Number.isInteger(r.earlyReturnMaxSteers) &&
+    (r.earlyReturnMaxSteers as number) >= 1 &&
+    (r.earlyReturnMaxSteers as number) <= EARLY_RETURN_MAX_STEERS_CEILING
+  ) {
+    out.earlyReturnMaxSteers = r.earlyReturnMaxSteers as number;
+  }
+  out.systemOne = sanitizeSystemOne(r.systemOne);
+  // Never materialize an absent systemOne as an explicit `undefined` key: a
+  // project file without a systemOne block would otherwise override — and erase
+  // — the global file's block during loadSettings' `{...global, ...project}`
+  // merge, since an own-key undefined spreads over a defined value. Deleting it
+  // keeps "not configured here" meaning "inherit", which is what lets a global
+  // classifier config apply to every project that does not override it.
+  if (out.systemOne === undefined) delete out.systemOne;
   if (typeof r.workflowsEnabled === "boolean") {
     out.workflowsEnabled = r.workflowsEnabled;
   }
@@ -560,7 +725,16 @@ export function saveSettings(s: SubagentsSettings, cwd: string = process.cwd()):
   const path = isGlobalPiRoot(cwd) ? globalPath() : projectPath(cwd);
   try {
     mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, JSON.stringify(s, null, 2), "utf-8");
+    // Preserve an on-disk `systemOne` block that the caller did not explicitly
+    // include, so a partial save (e.g. `saveSettings({ loopDetectionEnabled: false })`)
+    // can never erase the user's hand-edited endpoint/apiKey. Only a caller that
+    // explicitly passes a `systemOne` key (present, even if sanitized to
+    // undefined = "remove it") overrides what is on disk. Scoped to systemOne
+    // on purpose: every other field stays "caller's snapshot wins", so an absent
+    // field (the caller's "use default" signal) still drops out of the file.
+    const existing = readSettingsFile(path);
+    const merged = "systemOne" in s ? s : { ...s, systemOne: existing.systemOne };
+    writeFileSync(path, JSON.stringify(merged, null, 2), "utf-8");
     return true;
   } catch {
     return false;
@@ -593,7 +767,18 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (s.resultDisplay) appliers.setResultDisplay(s.resultDisplay);
   if (typeof s.workflowsEnabled === "boolean") appliers.setWorkflowsEnabled(s.workflowsEnabled);
   if (typeof s.loopDetectionEnabled === "boolean") appliers.setLoopDetectionEnabled(s.loopDetectionEnabled);
+  if (typeof s.gitProtectionEnabled === "boolean") appliers.setGitProtectionEnabled(s.gitProtectionEnabled);
   if (typeof s.allowModelFallback === "boolean") appliers.setAllowModelFallback(s.allowModelFallback);
+  if (typeof s.earlyReturnDetectionEnabled === "boolean") appliers.setEarlyReturnDetectionEnabled(s.earlyReturnDetectionEnabled);
+  if (typeof s.earlyReturnMaxSteers === "number") appliers.setEarlyReturnMaxSteers(s.earlyReturnMaxSteers);
+  // Unconditional (no `if (s.systemOne)` guard): when a settings file removes the
+  // block, in-memory config must clear too — otherwise a once-configured
+  // classifier would stay live in memory after its config was deleted, reading a
+  // stale endpoint/key until the next reload. `loadSettings` merges
+  // `{...global, ...project}`, where a project file with no `systemOne` key
+  // inherits the global block — so a genuinely-absent block only reaches here
+  // when neither scope defines one, which is exactly when it should be cleared.
+  appliers.setSystemOneConfig(s.systemOne);
 }
 
 /**
