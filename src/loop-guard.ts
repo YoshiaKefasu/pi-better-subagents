@@ -1,7 +1,7 @@
 /**
  * loop-guard.ts — detects a subagent stuck in a tool-call loop and breaks it.
  *
- * Two patterns, because a stuck agent loops in one of two ways:
+ * Three patterns, because a stuck agent loops in one of three ways:
  *
  *   1. **Same call, over and over.** The identical tool with byte-identical
  *      arguments, repeated. Detected by a per-fingerprint streak.
@@ -9,6 +9,14 @@
  *      read B, read A, read B, …`. No single call dominates, so a streak
  *      counter never fires; detected by scanning the recent history for a
  *      repeating sequence of period 2–8.
+ *   3. **One dead end, ever-changing arguments.** The same file or directory
+ *      hit over and over while every other argument changes — a new `pattern`
+ *      for the same `path`. Each call is a distinct fingerprint, so (1) never
+ *      fires and no cycle repeats, yet the run makes no progress. Detected by
+ *      a coarse per-target count over a sliding window derived from the call's
+ *      arguments (see
+ *      `targetKey`); the tool name is never consulted, so MCP tools are covered
+ *      without enumerating them.
  *
  * Both return `{ block: true, reason }` from `beforeToolCall`, so the model
  * sees the guard's message as a tool-result error and can change course —
@@ -56,6 +64,106 @@ export const SEQUENCE_MAX_PERIOD = 8;
 export const SEQUENCE_REPEATS = 3;
 /** Ring-buffer cap on remembered fingerprints for the cycle detector. */
 export const MAX_HISTORY = 64;
+/**
+ * Block when the same *exploration target* is hit this many times inside
+ * {@link TARGET_WINDOW}, even though the arguments differ. The screenshot case:
+ * an agent grepping `src/renderer/win32/candidate_like_box.h` with a new
+ * `pattern` every turn. Every call is a distinct fingerprint (so the streak
+ * ladder never fires), yet it is the same dead end being hammered — 1,600+
+ * calls, 7,000 s, no progress.
+ */
+export const TARGET_REPEAT_BLOCK = 12;
+/**
+ * Hard-abort once the same exploration target has been hit this many times
+ * inside {@link TARGET_WINDOW}: the block above was ignored, so the run is
+ * terminated and reported.
+ */
+export const TARGET_REPEAT_TERMINATE = 15;
+/**
+ * How many recent calls the target counter looks at.
+ *
+ * Counting a *window* rather than a run is deliberate: the observed 1,600-grep
+ * dead end was not perfectly consecutive — every few turns one call went to the
+ * containing directory (`src/renderer/win32`) instead of the file, which reset a
+ * consecutive counter back to zero and hid the loop forever. A window lets one
+ * stray call age out instead of erasing the evidence.
+ */
+export const TARGET_WINDOW = 20;
+/**
+ * Fields whose value names a place the call reads from: a file, a directory, a
+ * URL. Matched on the *key*, case-insensitively, so an MCP tool called
+ * `mcp__fs__read_multiple_files` with `path` is caught exactly like a built-in
+ * `read` — the guard never enumerates tool names, because it cannot know the
+ * MCP servers a given machine has installed.
+ */
+const LOCATOR_KEY_TOKENS: ReadonlySet<string> = new Set<string>([
+  "path",
+  "filepath",
+  "filename",
+  "file",
+  "files",
+  "dir",
+  "directory",
+  "folder",
+  "url",
+  "uri",
+  "glob",
+  "globs",
+  "workspace",
+  "repo",
+  "repository",
+]);
+/**
+ * Tokens that mark a key as payload no matter where they appear: a value named
+ * `fileContent` / `sourceCode` / `sqlBody` is data an agent legitimately
+ * rewrites every turn, never a place.
+ */
+const HARD_PAYLOAD_KEY_TOKENS: ReadonlySet<string> = new Set<string>([
+  "content",
+  "contents",
+  "body",
+  "data",
+  "text",
+  "bytes",
+  "blob",
+  "code",
+  "sql",
+]);
+/**
+ * Tokens that only mean "payload" when they are the *whole* key. `query` alone
+ * is a search string, but `queryPath` names a place; `name` alone is an
+ * identifier, but `fileName` is a file. Judging these as a compound would hide
+ * exactly the dead end this axis exists to catch.
+ */
+const SOFT_PAYLOAD_KEY_TOKENS: ReadonlySet<string> = new Set<string>([
+  "source",
+  "query",
+  "pattern",
+  "regex",
+  "id",
+  "language",
+  "cause",
+  "name",
+]);
+/**
+ * Keys that describe *where the process runs*, not what it works on. Skipped in
+ * both passes: otherwise `bash {command:"git status", cwd:"/repo"}` would be
+ * filed under `/repo`, and a dozen different git commands in one checkout would
+ * read as one dead end.
+ */
+const CONTEXT_KEY_TOKENS: ReadonlySet<string> = new Set<string>(["cwd", "root"]);
+// `root` is excluded on purpose: it is overwhelmingly the working directory of
+// a listing command, and treating it as a target would block a dozen different
+// `list` calls in one repo. Directory-scoped loops still surface through an
+// explicit `path`/`dir` argument, which the keyed pass prefers.
+
+/**
+ * A string that *looks* like a locator even when its key says nothing:
+ * contains a path separator, or is a `name.ext` whose extension starts with a
+ * letter. The letter requirement keeps versions and decimals (`1.5`, `v1.2`,
+ * `1.5.3`) out — those are values an agent legitimately varies.
+ */
+const LOCATOR_VALUE_HINT = /[\\/]|^(?=.*[A-Za-z])[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7}$/;
 
 /**
  * Tools whose repeated calls are a legitimate wait, not a loop. The guard
@@ -118,7 +226,110 @@ function shortLabel(fp: string): string {
   return args && args !== "{}" ? `${tool}(${args})` : tool;
 }
 
-/** Build the block reason the model sees. Kept in one place so the tone is consistent. */
+/**
+ * The place a call is aimed at, or undefined when the tool names no single
+ * locator. Deliberately generic — derived from the argument shape, never from a
+ * list of tool names: built-ins, MCP tools and anything added later all work.
+ *
+ * Coarse on purpose: it is the axis along which an agent hammers one dead end
+ * while varying every other argument (a new `pattern` for the same `path`, a
+ * new `offset` for the same file, a new query against the same document).
+ */
+function targetKey(toolName: string, input: unknown): string | undefined {
+  const locator = findLocator(input, 0);
+  return locator === undefined ? undefined : `${toolName}\0${locator}`;
+}
+
+
+/**
+ * Depth cap for the locator walk. Three levels covers the shapes seen in the
+ * wild (`{path}`, `{request:{file_path}}`, `{args:{input:{path}}}`); deeper
+ * nesting is request payload, and walking it would cost time per tool call.
+ */
+const LOCATOR_MAX_DEPTH = 3;
+/**
+ * Array entries inspected per level. Multi-file tools send a handful of paths;
+ * eight is enough to find the first one without scanning a batch payload.
+ */
+const LOCATOR_MAX_ITEMS = 8;
+/**
+ * Strings longer than this are payload (file bodies, code blocks), never a
+ * locator. 2 KB is well above the longest real path and far below any body, so
+ * the walk rejects huge strings before copying them.
+ */
+const LOCATOR_MAX_CHARS = 2048;
+
+/** Split `filePath` / `file_path` / `FILEPATH` into lowercase tokens. */
+function keyTokens(key: string): string[] {
+  return key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(token => token !== "");
+}
+
+/** True when a key names a place (and is not a payload key such as `fileContent`). */
+function isLocatorKey(key: string): boolean {
+  const tokens = keyTokens(key);
+  if (tokens.some(token => HARD_PAYLOAD_KEY_TOKENS.has(token))) return false;
+  if (tokens.length === 1 && SOFT_PAYLOAD_KEY_TOKENS.has(tokens[0])) return false;
+  return tokens.some(token => LOCATOR_KEY_TOKENS.has(token));
+}
+
+/** Normalize separators so `src\a.ts` and `src/a.ts` are one target. */
+function normalizeLocator(value: string): string {
+  return value.replace(/\\/g, "/");
+}
+
+/**
+ * First locator inside `value`, walking keys in sorted order so the result is
+ * deterministic regardless of the JSON key order the model produced.
+ *
+ * Two passes on purpose: a *keyed* locator (`path`, `file_path`) always wins
+ * over a value that merely looks like a path. Without that ordering, a
+ * `bash {command:"git status", cwd:"/repo"}` call would be filed under `/repo`
+ * and a dozen different git commands in one checkout would read as one dead end.
+ */
+function findLocator(value: unknown, depth: number): string | undefined {
+  return walkLocator(value, depth, true) ?? walkLocator(value, depth, false);
+}
+
+function walkLocator(value: unknown, depth: number, byKey: boolean): string | undefined {
+  if (depth > LOCATOR_MAX_DEPTH || value === null || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, LOCATOR_MAX_ITEMS)) {
+      const hit = walkLocator(item, depth + 1, byKey);
+      if (hit !== undefined) return hit;
+    }
+    return undefined;
+  }
+  const record = value as Record<string, unknown>;
+  for (const key of Object.keys(record).sort()) {
+    if (keyTokens(key).some(token => CONTEXT_KEY_TOKENS.has(token))) continue;
+    const entry = record[key];
+    if (typeof entry === "string") {
+      // Length is checked BEFORE trim(): a 500KB file body must not be copied
+      // just to be discarded.
+      if (entry.length > LOCATOR_MAX_CHARS) continue;
+      const trimmed = entry.trim();
+      if (trimmed === "") continue;
+      const hit = byKey ? (isLocatorKey(key) ? trimmed : undefined) : LOCATOR_VALUE_HINT.test(trimmed) ? trimmed : undefined;
+      if (hit !== undefined) return normalizeLocator(hit);
+      continue;
+    }
+    const hit = walkLocator(entry, depth + 1, byKey);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
+/** Locator part of a target key (`tool\0locator`), for the block reason. */
+function shortLocator(target: string): string {
+  const nul = target.indexOf("\0");
+  return nul === -1 ? target : target.slice(nul + 1);
+}
+
 function loopReason(detail: string): LoopVerdict {
   return {
     block: true,
@@ -154,6 +365,13 @@ export class LoopGuard {
   private streak = 0;
   /** The fingerprint currently streaking, or undefined before the first call. */
   private lastKey: string | undefined;
+  /**
+   * Recent exploration targets (see {@link targetKey}), oldest first, capped at
+   * {@link TARGET_WINDOW}. A *window* rather than a streak: an occasional call
+   * aimed elsewhere must age out, not reset the count (the real dead end
+   * alternated the file with its parent directory).
+   */
+  private readonly targetHistory: string[] = [];
   /** Recent fingerprints, oldest first, capped at {@link MAX_HISTORY}. */
   private readonly history: string[] = [];
   /**
@@ -202,6 +420,21 @@ export class LoopGuard {
       this.lastKey = key;
     }
 
+    // Coarse window: the same exploration target hit repeatedly with different
+    // arguments. One call aimed elsewhere does NOT reset it (the real dead end
+    // interleaved the file with its parent directory); entries age out of
+    // TARGET_WINDOW instead.
+    // Exempt tools are a legitimate wait: they must not advance this counter,
+    // or a dozen `get_subagent_result` polls would prime a block for the next
+    // real call on the same target.
+    const target = exempt ? undefined : targetKey(toolName, input);
+    if (target !== undefined) {
+      this.targetHistory.push(target);
+      if (this.targetHistory.length > TARGET_WINDOW) this.targetHistory.shift();
+    }
+    const targetHits =
+      target === undefined ? 0 : this.targetHistory.filter(key => key === target).length;
+
     // History for the cycle detector, capped so memory stays bounded and old
     // calls eventually fall out of consideration.
     this.history.push(key);
@@ -220,6 +453,25 @@ export class LoopGuard {
     }
     if (this.streak >= LOOP_THRESHOLD) {
       return loopReason(`同一のツール呼び出し（${shortLabel(key)}）が ${this.streak} 回連続しました`);
+    }
+
+    // Coarse target streak: same file/dir hammered with ever-changing
+    // arguments. The exact-fingerprint ladder above can never see this, which
+    // is how a run reached 1,600+ greps on one file without being stopped.
+    if (target !== undefined && targetHits >= TARGET_REPEAT_TERMINATE) {
+      return this.latchTerminate({
+        toolName: toolName,
+        count: targetHits,
+        detail:
+          `同じ対象（${shortLocator(target)}）への ${toolName} が引数を変えながら ` +
+          `直近 ${TARGET_WINDOW} 回のうち ${targetHits} 回に達しました`,
+      });
+    }
+    if (target !== undefined && targetHits >= TARGET_REPEAT_BLOCK) {
+      return loopReason(
+        `同じ対象（${shortLocator(target)}）への ${toolName} が引数を変えながら ` +
+          `直近 ${TARGET_WINDOW} 回のうち ${targetHits} 回に達しました`,
+      );
     }
 
     const cycle = this.detectCycle();
@@ -316,6 +568,7 @@ export class LoopGuard {
   reset(): void {
     this.streak = 0;
     this.lastKey = undefined;
+    this.targetHistory.length = 0;
     this.history.length = 0;
     this.cycleBlockRun = 0;
     this.terminated = false;
@@ -325,6 +578,13 @@ export class LoopGuard {
 
 /** One guard per session, so the streak/history persist across a run's many calls. */
 const guards = new WeakMap<AgentSession, LoopGuard>();
+/**
+ * Sessions whose loop already triggered `abort()`. The guard's latch replays the
+ * terminate verdict for every later call (the abort is fire-and-forget, so the
+ * run keeps producing turns until it lands), and aborting once per replayed
+ * verdict would spam the session with redundant aborts.
+ */
+const abortedSessions = new WeakSet<AgentSession>();
 
 /**
  * The loop that forced a termination, per session. Set by `installLoopGuard`
@@ -423,7 +683,10 @@ export function installLoopGuard(session: AgentSession, enabled: boolean): void 
         // this hook returns); the runner renders the parent report from
         // consumeLoopTermination after the run unwinds.
         pendingTerminations.set(session, verdict.terminationInfo!);
-        void session.abort();
+        if (!abortedSessions.has(session)) {
+          abortedSessions.add(session);
+          void session.abort();
+        }
       }
       return { block: true, reason: verdict.reason };
     }
@@ -438,4 +701,5 @@ export function installLoopGuard(session: AgentSession, enabled: boolean): void 
  */
 export function resetLoopGuard(session: AgentSession): void {
   guards.get(session)?.reset();
+  abortedSessions.delete(session);
 }

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import {
@@ -14,6 +15,9 @@ import {
   SEQUENCE_MAX_PERIOD,
   SEQUENCE_MIN_PERIOD,
   SEQUENCE_REPEATS,
+  TARGET_REPEAT_BLOCK,
+  TARGET_REPEAT_TERMINATE,
+  TARGET_WINDOW,
 } from "../src/loop-guard.js";
 
 /** Shorthand: observe a `read` on a fixed path, the canonical looping call. */
@@ -419,5 +423,379 @@ describe("constants", () => {
     expect(SEQUENCE_MAX_PERIOD).toBe(8);
     expect(SEQUENCE_REPEATS).toBe(3);
     expect(MAX_HISTORY).toBe(64);
+  expect(TARGET_REPEAT_BLOCK).toBe(12);
+  expect(TARGET_REPEAT_TERMINATE).toBe(15);
+  // The block must fire before the terminate, or the model never gets a chance
+  // to change course.
+  expect(TARGET_REPEAT_BLOCK).toBeLessThan(TARGET_REPEAT_TERMINATE);
+  });
+});
+
+describe("LoopGuard — same target, changing arguments", () => {
+  /** The screenshot case: one file grepped with a new `pattern` every turn. */
+  const grepSamePath = (guard: LoopGuard, i: number): LoopVerdict | undefined =>
+    guard.observe("grep", { path: "src/renderer/win32/candidate_like_box.h", pattern: `symbol_${i}` });
+
+  it(`allows ${TARGET_REPEAT_BLOCK - 1} different-argument calls on one target`, () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(grepSamePath(guard, i)).toBeUndefined();
+    }
+  });
+
+  it(`blocks on the ${TARGET_REPEAT_BLOCK}th call on the same target`, () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) grepSamePath(guard, i);
+    const v = grepSamePath(guard, TARGET_REPEAT_BLOCK);
+    expect(v?.block).toBe(true);
+    expect(v?.reason).toContain("同じ対象");
+    expect(v?.terminate).toBeUndefined();
+  });
+
+  it(`hard-terminates on the ${TARGET_REPEAT_TERMINATE}th call on the same target`, () => {
+    const guard = new LoopGuard();
+    let terminate: LoopVerdict | undefined;
+    for (let i = 0; i < TARGET_REPEAT_TERMINATE; i++) {
+      const v = grepSamePath(guard, i);
+      if (v?.terminate) terminate = v;
+    }
+    expect(terminate?.terminate).toBe(true);
+    expect(terminate?.terminationInfo?.count).toBe(TARGET_REPEAT_TERMINATE);
+  });
+
+  it("does not accumulate across different targets (varied exploration)", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK * 2; i++) {
+      expect(guard.observe("grep", { path: `file_${i}.ts`, pattern: "x" })).toBeUndefined();
+    }
+  });
+
+  it("does not reset on a single unrelated call (window, not streak)", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) grepSamePath(guard, i);
+    // One stray call must not erase the evidence — that is exactly how the real
+    // dead end stayed invisible.
+    guard.observe("bash", { command: "echo hi" });
+    expect(grepSamePath(guard, 99)?.block).toBe(true);
+  });
+
+  it("lets old calls age out of the window", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) grepSamePath(guard, i);
+    // Push the earlier greps past the window with other *targeted* work.
+    for (let i = 0; i < TARGET_WINDOW; i++) {
+      guard.observe("read", { path: `other_${i}.ts` });
+    }
+    expect(grepSamePath(guard, 99)).toBeUndefined();
+  });
+
+  it("applies to any tool, not a fixed name list (edit on one file is counted)", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(guard.observe("edit", { path: "a.ts", oldText: `a${i}`, newText: `b${i}` })).toBeUndefined();
+    }
+    expect(guard.observe("edit", { path: "a.ts", oldText: "x", newText: "y" })?.block).toBe(true);
+  });
+
+  it("catches MCP tools without knowing their names (path arg)", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(
+        guard.observe("mcp__fs__read_multiple_files", { path: "src/app.ts", query: `q${i}` }),
+      ).toBeUndefined();
+    }
+    expect(
+      guard.observe("mcp__fs__read_multiple_files", { path: "src/app.ts", query: "last" })?.block,
+    ).toBe(true);
+  });
+
+  it("catches MCP tools whose locator sits in a nested object", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(
+        guard.observe("mcp__ctx7__query_docs", { request: { library: "react", file_path: "docs.md", n: i } }),
+      ).toBeUndefined();
+    }
+    expect(
+      guard.observe("mcp__ctx7__query_docs", { request: { library: "vue", file_path: "docs.md", n: 99 } })?.block,
+    ).toBe(true);
+  });
+
+  it("catches a locator given only as a path-like value under a generic key", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(guard.observe("custom_tool", { arg: "src/deep/file.ts", extra: i })).toBeUndefined();
+    }
+    expect(guard.observe("custom_tool", { arg: "src/deep/file.ts", extra: 99 })?.block).toBe(true);
+  });
+
+  it("counts read on one file with a shifting offset as the same target", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(guard.observe("read", { path: "big.ts", offset: i * 100, limit: 100 })).toBeUndefined();
+    }
+    expect(guard.observe("read", { path: "big.ts", offset: 9999, limit: 100 })?.block).toBe(true);
+  });
+
+  it("reset clears the target streak", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) grepSamePath(guard, i);
+    guard.reset();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(grepSamePath(guard, i)).toBeUndefined();
+    }
+  });
+});
+
+describe("installLoopGuard — E2E: the 1,600-grep dead end", () => {
+  it("blocks then aborts a run that greps one file with a new pattern every turn", async () => {
+    const { session, aborts } = mockSession();
+    installLoopGuard(session, true);
+
+    let firstBlockAt = 0;
+    for (let i = 1; i <= TARGET_REPEAT_TERMINATE; i++) {
+      const v = await callHook(session, "grep", {
+        path: "src/renderer/win32/candidate_like_box.h",
+        pattern: `symbol_${i}`,
+      });
+      if (v?.block && firstBlockAt === 0) firstBlockAt = i;
+    }
+
+    // Blocked exactly at the coarse threshold, aborted at the terminate one.
+    expect(firstBlockAt).toBe(TARGET_REPEAT_BLOCK);
+    expect(aborts()).toBe(1);
+
+    // The parent-facing facts were staged for the runner to report.
+    const info = consumeLoopTermination(session);
+    expect(info?.count).toBe(TARGET_REPEAT_TERMINATE);
+    expect(info?.detail).toContain("同じ対象");
+  });
+
+  it("never blocks a run that explores many different files", async () => {
+    const { session, aborts } = mockSession();
+    installLoopGuard(session, true);
+    for (let i = 0; i < 60; i++) {
+      await expect(callHook(session, "grep", { path: `src/file_${i}.ts`, pattern: "x" })).resolves.toBeUndefined();
+    }
+    expect(aborts()).toBe(0);
+  });
+});
+
+describe("LoopGuard — locator precision (false-positive guards)", () => {
+  it("ignores payload keys that merely contain a locator token (profileId)", () => {
+    const guard = new LoopGuard();
+    // `profileId` must not read as `profile` + locator; every sql differs.
+    for (let i = 0; i < TARGET_REPEAT_TERMINATE + 3; i++) {
+      expect(guard.observe("db_query", { profileId: "user-42", sql: `select ${i}` })).toBeUndefined();
+    }
+  });
+
+  it("ignores fileContent / sourceCode (payload, not a place)", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_TERMINATE + 3; i++) {
+      expect(guard.observe("write", { fileContent: "x", sourceCode: "y", n: i })).toBeUndefined();
+    }
+  });
+
+  it("still counts filePath (locator token, no payload token)", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(guard.observe("tool", { filePath: "a.ts", n: i })).toBeUndefined();
+    }
+    expect(guard.observe("tool", { filePath: "a.ts", n: 99 })?.block).toBe(true);
+  });
+
+  it("does not file a cwd-only bash call under the directory (varied commands stay free)", () => {
+    const guard = new LoopGuard();
+    const commands = [
+      "git status",
+      "git log --oneline -5",
+      "git diff",
+      "git show HEAD",
+      "git blame a.ts",
+      "git branch -a",
+      "git tag",
+      "git remote -v",
+      "git stash list",
+      "git fetch",
+      "git gc",
+      "git fsck",
+      "git reflog",
+      "git shortlog -sn",
+      "git count-objects -v",
+    ];
+    for (const command of commands) {
+      expect(guard.observe("bash", { command, cwd: "/repo" })).toBeUndefined();
+    }
+  });
+
+  it("does not treat a version or decimal as a locator", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_TERMINATE + 3; i++) {
+      expect(guard.observe("deploy", { version: "1.5", attempt: i })).toBeUndefined();
+      expect(guard.observe("deploy", { version: "v1.2", attempt: i })).toBeUndefined();
+    }
+  });
+
+  it("normalizes separators so src\\a.ts and src/a.ts are one target", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+      expect(guard.observe("read", { path: i % 2 === 0 ? "src\\a.ts" : "src/a.ts", offset: i })).toBeUndefined();
+    }
+    expect(guard.observe("read", { path: "src/a.ts", offset: 999 })?.block).toBe(true);
+  });
+
+  it("does not let exempt polling prime the target streak", async () => {
+    const { session } = mockSession();
+    installLoopGuard(session, true);
+    // A long wait loop on one result path must not arm a block for the real call.
+    for (let i = 0; i < TARGET_REPEAT_TERMINATE + 5; i++) {
+      await expect(
+        callHook(session, "get_subagent_result", { resultPath: "out.txt", attempt: i }),
+      ).resolves.toBeUndefined();
+    }
+    expect(await callHook(session, "grep", { path: "out.txt", pattern: "first" })).toBeUndefined();
+  });
+
+  it("prefers a keyed locator over a value that merely looks like a path", () => {
+    const guard = new LoopGuard();
+    // Two different files but the same command-shaped payload: the paths win,
+    // so this is varied work, not a dead end.
+    for (let i = 0; i < TARGET_REPEAT_TERMINATE + 3; i++) {
+      expect(guard.observe("run", { command: "cd /repo && npm test", path: `src/f${i}.ts` })).toBeUndefined();
+    }
+  });
+});
+
+describe("LoopGuard — compound locator keys (soft payload tokens)", () => {
+  const cases: [string, string][] = [
+    ["sourcePath", "docs"],
+    ["fileName", "docs"],
+    ["file_name", "docs"],
+    ["pattern_path", "docs"],
+    ["queryPath", "docs"],
+  ];
+
+  for (const [key, value] of cases) {
+    it(`treats ${key} as a locator even when the value is not path-shaped`, () => {
+      const guard = new LoopGuard();
+      for (let i = 0; i < TARGET_REPEAT_BLOCK - 1; i++) {
+        expect(guard.observe("search", { [key]: value, query: `q${i}` })).toBeUndefined();
+      }
+      expect(guard.observe("search", { [key]: value, query: "last" })?.block).toBe(true);
+    });
+  }
+
+  it("still ignores a soft payload token used on its own (query / name)", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_TERMINATE + 3; i++) {
+      expect(guard.observe("search", { query: "react hooks", page: i })).toBeUndefined();
+      expect(guard.observe("lookup", { name: "react", page: i })).toBeUndefined();
+    }
+  });
+
+  it("still ignores hard payload tokens inside compounds (fileContent / sourceCode)", () => {
+    const guard = new LoopGuard();
+    for (let i = 0; i < TARGET_REPEAT_TERMINATE + 3; i++) {
+      expect(guard.observe("write", { fileContent: "x", sourceCode: "y", n: i })).toBeUndefined();
+    }
+  });
+});
+
+describe("installLoopGuard — E2E: the real 1,600-grep shape (4 parallel greps per turn)", () => {
+  const FILE = "src/renderer/win32/candidate_like_box.h";
+  const DIR = "src/renderer/win32";
+
+  /** One model turn: four parallel greps on the same file, new pattern each. */
+  const turn = (session: AgentSession, t: number, dirFirst = false) => {
+    const calls: Promise<{ block: true; reason: string } | undefined>[] = [];
+    for (let k = 0; k < 4; k++) {
+      const path = dirFirst && k === 0 ? DIR : FILE;
+      calls.push(callHook(session, "grep", { path, pattern: `sym_${t}_${k}` }));
+    }
+    return Promise.all(calls);
+  };
+
+  it("blocks by the third turn and aborts by the fourth, even with a stray directory grep", async () => {
+    const { session, aborts } = mockSession();
+    installLoopGuard(session, true);
+
+    const blockedAt: number[] = [];
+    let aborted = false;
+    for (let t = 0; t < 6 && !aborted; t++) {
+      // Every other turn sends one call to the parent directory instead of the
+      // file — the real run did exactly this, and it is what reset the old
+      // consecutive counter to zero.
+      const results = await turn(session, t, t % 2 === 1);
+      results.forEach((r, k) => {
+        if (r?.block) blockedAt.push(t * 4 + k);
+      });
+      if (aborts() > 0) aborted = true;
+    }
+
+    expect(blockedAt.length).toBeGreaterThan(0);
+    expect(aborts()).toBe(1);
+    const info = consumeLoopTermination(session);
+    expect(info?.detail).toContain("直近");
+  });
+
+  it("still allows 4-per-turn work spread across many different files", async () => {
+    const { session, aborts } = mockSession();
+    installLoopGuard(session, true);
+    for (let t = 0; t < 8; t++) {
+      const results = await Promise.all(
+        [0, 1, 2, 3].map(k => callHook(session, "grep", { path: `src/m${t}_${k}.ts`, pattern: "x" })),
+      );
+      expect(results.every(r => r === undefined)).toBe(true);
+    }
+    expect(aborts()).toBe(0);
+  });
+});
+
+describe("LoopGuard — replay of the real 1,657-call dead end", () => {
+  // Extracted from subagent session 01a26f80 (executor-5, JustType, 2026-12-13):
+  // 1,584 greps, 1,415 of them on src/renderer/win32/candidate_like_box.h, with
+  // the pattern changed every turn and the parent directory mixed in every few
+  // turns. This is the shape that ran for 7,065 s and 3.9M tokens.
+  const fixture = JSON.parse(
+    readFileSync(new URL("./fixtures/loop-real-180-calls.json", import.meta.url), "utf8"),
+  ) as { calls: { name: string; arguments: unknown }[] };
+
+  /** Replay the recorded calls through one guard, reporting where it first fires. */
+  function replay(calls: { name: string; arguments: unknown }[]): {
+    firstBlock: number;
+    firstTerminate: number;
+  } {
+    const guard = new LoopGuard();
+    let firstBlock = -1;
+    let firstTerminate = -1;
+    for (let i = 0; i < calls.length; i++) {
+      const v = guard.observe(calls[i].name, calls[i].arguments);
+      if (v?.block && firstBlock === -1) firstBlock = i + 1;
+      if (v?.terminate && firstTerminate === -1) {
+        firstTerminate = i + 1;
+        break;
+      }
+    }
+    return { firstBlock, firstTerminate };
+  }
+
+  it("stops the real run within the first 200 calls instead of 1,657", () => {
+    const { firstBlock, firstTerminate } = replay(fixture.calls);
+    // The recorded run burned 1,657 calls; the guard must cut it far earlier.
+    expect(firstBlock).toBeGreaterThan(0);
+    expect(firstBlock).toBeLessThanOrEqual(200);
+    expect(firstTerminate).toBeGreaterThan(firstBlock);
+    expect(firstTerminate).toBeLessThanOrEqual(210);
+  });
+
+  it("does not fire on the same run with the targets shuffled (no dead end)", () => {
+    // Same call shapes, but every call aims at a different file: this is the
+    // exploration the guard must never punish.
+    const scattered = fixture.calls.map((call, i) => ({
+      name: call.name,
+      arguments: { path: `src/renderer/win32/file_${i}.h`, pattern: `p${i}` },
+    }));
+    expect(replay(scattered).firstBlock).toBe(-1);
   });
 });
