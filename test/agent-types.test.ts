@@ -137,6 +137,43 @@ describe("agent type registry", () => {
     });
   });
 
+  describe("case-insensitive override of a built-in default", () => {
+    afterEach(() => {
+      registerAgents(new Map());
+    });
+
+    // On Windows the filename is case-insensitive: a user file `explore.md` that
+    // declares `name: explore` registers under `explore` while the embedded default
+    // stays under `Explore`. An exact-only match always hit the default, so the
+    // local override (model:, prompt, tools) was never reachable.
+    function withLowercaseUserOverride(): void {
+      registerAgents(new Map([
+        ["explore", makeAgentConfig({ name: "explore", model: "cli-router/sensenova-6.8-flash" })],
+      ]));
+    }
+
+    it("resolves the exact default when no user override exists", () => {
+      registerAgents(new Map());
+      expect(getAgentConfig("Explore")?.isDefault).toBe(true);
+      expect(resolveSpawnType("Explore")).toEqual({ ok: true, type: "Explore" });
+    });
+
+    it("resolves the lowercase user agent when the exact default is overridden", () => {
+      withLowercaseUserOverride();
+      // Caller asked for the built-in spelling, but the user agent wins.
+      expect(getAgentConfig("Explore")?.model).toBe("cli-router/sensenova-6.8-flash");
+      expect(getAgentConfig("Explore")?.isDefault).not.toBe(true);
+      expect(resolveSpawnType("Explore")).toEqual({ ok: true, type: "explore" });
+    });
+
+    it("still resolves a plain non-default exact match as itself", () => {
+      registerAgents(new Map([
+        ["scout", makeAgentConfig({ name: "scout" })],
+      ]));
+      expect(resolveSpawnType("scout")).toEqual({ ok: true, type: "scout" });
+    });
+  });
+
   describe("disable defaults", () => {
     // Module-level flag — always reset so later describes see the default roster.
     afterEach(() => {

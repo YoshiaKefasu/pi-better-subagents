@@ -89,12 +89,6 @@ export function buildTodosHeaderBlock(record: NestedTodoRecord): string | undefi
   return `--- Subagent Todos ---\n${renderTodos(todos)}`;
 }
 
-/** 未完了 ToDo がある子エージェントへ送るリマインド文を組み立てる。runner とテストの共通仕様。 */
-export function buildTodoNudgePrompt(unfinished: SubagentTodo[]): string {
-  const list = unfinished.map(item => `- [${item.id}] (${item.status}) ${item.content}`).join("\n");
-  return `ToDoまだまだ残ってます。全部終わらせてから報告してください。\n\n未完了タスク (${unfinished.length}件):\n${list}`;
-}
-
 function textResult(text: string, isError = false) {
   return { content: [{ type: "text" as const, text }], isError, details: {} };
 }

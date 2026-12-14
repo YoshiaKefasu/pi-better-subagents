@@ -6,6 +6,7 @@ import {
   applyAndEmitLoaded,
   applySettings,
   isAllowModelFallback,
+  isGitProtectionEnabled,
   isLoopDetectionEnabled,
   loadSettings,
   persistToastFor,
@@ -13,6 +14,7 @@ import {
   saveAndEmitChanged,
   saveSettings,
   setAllowModelFallback,
+  setGitProtectionEnabled,
   setLoopDetectionEnabled,
 } from "../src/settings.js";
 
@@ -298,6 +300,15 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({});
   });
 
+  it("round-trips gitProtectionEnabled; drops non-boolean", () => {
+    saveSettings({ gitProtectionEnabled: false }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ gitProtectionEnabled: false });
+    saveSettings({ gitProtectionEnabled: true }, projectDir);
+    expect(loadSettings(projectDir)).toEqual({ gitProtectionEnabled: true });
+    writeProject({ gitProtectionEnabled: "off" } as any);
+    expect(loadSettings(projectDir)).toEqual({});
+  });
+
   it("round-trips allowModelFallback; drops non-boolean", () => {
     saveSettings({ allowModelFallback: false }, projectDir);
     expect(loadSettings(projectDir)).toEqual({ allowModelFallback: false });
@@ -328,6 +339,35 @@ describe("settings persistence", () => {
     expect(existsSync(join(projectDir, ".pi"))).toBe(false);
     saveSettings({ maxConcurrent: 4 }, projectDir);
     expect(existsSync(projectFile())).toBe(true);
+  });
+
+  it("saveSettings preserves an on-disk systemOne block across a partial save", () => {
+    const systemOne = { endpoint: "http://127.0.0.1:1111/v1/systemone", model: "dennou-systemone", apiKey: "sk-secret" };
+    saveSettings({ systemOne, maxConcurrent: 3 }, projectDir);
+    // An unrelated later toggle (partial snapshot without a systemOne key)...
+    saveSettings({ loopDetectionEnabled: false }, projectDir);
+    // ...must not erase the hand-edited classifier config.
+    const onDisk = JSON.parse(readFileSync(projectFile(), "utf-8"));
+    expect(onDisk.systemOne).toEqual(systemOne);
+    expect(onDisk.loopDetectionEnabled).toBe(false);
+    // And it survives a load too.
+    expect(loadSettings(projectDir).systemOne).toEqual(systemOne);
+  });
+
+  it("saveSettings lets an explicit systemOne key override/remove the on-disk one", () => {
+    saveSettings({ systemOne: { endpoint: "http://a/v1/systemone", model: "a" } }, projectDir);
+    saveSettings({ systemOne: { endpoint: "http://b/v1/systemone", model: "b" } }, projectDir);
+    expect(loadSettings(projectDir).systemOne?.endpoint).toBe("http://b/v1/systemone");
+    // Explicit removal (present-but-empty after sanitize) is honored, not resurrected.
+    saveSettings({ systemOne: undefined }, projectDir);
+    expect(loadSettings(projectDir).systemOne).toBeUndefined();
+  });
+
+  it("loadSettings lets a project without systemOne inherit the global block", () => {
+    const globalSystemOne = { endpoint: "http://global/v1/systemone", model: "global" };
+    writeGlobal({ systemOne: globalSystemOne });
+    saveSettings({ maxConcurrent: 2 }, projectDir);
+    expect(loadSettings(projectDir).systemOne).toEqual(globalSystemOne);
   });
 
   it("round-trips defaultMaxTurns: 0 (unlimited marker)", () => {
@@ -623,7 +663,11 @@ describe("settings persistence", () => {
         setShowCost: vi.fn(),
         setShowModel: vi.fn(),
         setLoopDetectionEnabled: vi.fn(),
+        setGitProtectionEnabled: vi.fn(),
         setAllowModelFallback: vi.fn(),
+        setEarlyReturnDetectionEnabled: vi.fn(),
+        setEarlyReturnMaxSteers: vi.fn(),
+        setSystemOneConfig: vi.fn(),
       };
     });
 
@@ -651,6 +695,14 @@ describe("settings persistence", () => {
 
       applySettings({ loopDetectionEnabled: true }, appliers);
       expect(appliers.setLoopDetectionEnabled).toHaveBeenCalledWith(true);
+    });
+
+    it("applies gitProtectionEnabled", () => {
+      applySettings({ gitProtectionEnabled: false }, appliers);
+      expect(appliers.setGitProtectionEnabled).toHaveBeenCalledWith(false);
+
+      applySettings({ gitProtectionEnabled: true }, appliers);
+      expect(appliers.setGitProtectionEnabled).toHaveBeenCalledWith(true);
     });
 
     it("applies allowModelFallback", () => {
@@ -821,6 +873,20 @@ describe("settings persistence", () => {
     // Absence preserves the in-memory default — the applier must NOT be
     // called, otherwise loading a settings file without the field would
     // overwrite the runtime default with `undefined`.
+    it("calls setSystemOneConfig unconditionally, clearing in-memory config when the block is absent", () => {
+      // The block was removed from the file: in-memory config must clear too,
+      // otherwise a once-configured classifier would stay live (stale endpoint/key)
+      // until the next reload. Hence the call is unconditional — absent = clear.
+      applySettings({}, appliers);
+      expect(appliers.setSystemOneConfig).toHaveBeenCalledWith(undefined);
+    });
+
+    it("calls setSystemOneConfig with the block when present", () => {
+      const systemOne = { endpoint: "http://127.0.0.1:1111/v1/systemone", model: "dennou-systemone" };
+      applySettings({ systemOne }, appliers);
+      expect(appliers.setSystemOneConfig).toHaveBeenCalledWith(systemOne);
+    });
+
     it("does not call setSchedulingEnabled when the field is absent", () => {
       applySettings({ maxConcurrent: 4 }, appliers);
       expect(appliers.setSchedulingEnabled).not.toHaveBeenCalled();
@@ -871,7 +937,11 @@ describe("settings persistence", () => {
         setShowCost: vi.fn(),
         setShowModel: vi.fn(),
         setLoopDetectionEnabled: vi.fn(),
+        setGitProtectionEnabled: vi.fn(),
         setAllowModelFallback: vi.fn(),
+        setEarlyReturnDetectionEnabled: vi.fn(),
+        setEarlyReturnMaxSteers: vi.fn(),
+        setSystemOneConfig: vi.fn(),
       };
     });
 
@@ -958,12 +1028,26 @@ describe("loop detection + model lock live state", () => {
   // defaults after each test so the state never leaks between tests.
   afterEach(() => {
     setLoopDetectionEnabled(true);
+    setGitProtectionEnabled(true);
     setAllowModelFallback(true);
   });
 
   it("defaults both to on", () => {
     expect(isLoopDetectionEnabled()).toBe(true);
     expect(isAllowModelFallback()).toBe(true);
+  });
+
+  it("defaults git protection to on", () => {
+    // On is the safe default: an unconfigured install must not hand subagents
+    // the ability to rewrite the working tree.
+    expect(isGitProtectionEnabled()).toBe(true);
+  });
+
+  it("toggles git protection", () => {
+    setGitProtectionEnabled(false);
+    expect(isGitProtectionEnabled()).toBe(false);
+    setGitProtectionEnabled(true);
+    expect(isGitProtectionEnabled()).toBe(true);
   });
 
   it("toggles loop detection", () => {

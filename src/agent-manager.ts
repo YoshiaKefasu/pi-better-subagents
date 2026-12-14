@@ -10,12 +10,14 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Model } from "@earendil-works/pi-ai";
 import { type AgentSession, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { resumeAgent, runAgent, type ToolActivity } from "./agent-runner.js";
 import { clearAskUserWaiting } from "./ask-user.js";
+import { resetEarlyReturnGate } from "./early-return-guard.js";
+import { grantGitAllowance } from "./git-guard.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { isUpstreamUnreachableError, isUsageLimitError } from "./model-fallback-chain.js";
 import { describeModel } from "./model-resolver.js";
@@ -24,7 +26,7 @@ import { loadSubagentsRetrySettings, type SubagentsRetrySettings } from "./subag
 import type { AgentInvocation, AgentRecord, IsolationMode, MentionResolution, SubagentType, ThinkingLevel } from "./types.js";
 import { addUsage, type LifetimeUsage } from "./usage.js";
 import type { CompiledSchema } from "./workflow/json-schema.js";
-import { cleanupWorktree, createWorktree, isWorktreeIsolationEnabled, pruneWorktrees, } from "./worktree.js";
+import { cleanupWorktree, createWorktree, ensureWorktree, isWorktreeIsolationEnabled, pruneWorktrees, } from "./worktree.js";
 
 export type OnAgentComplete = (record: AgentRecord) => void;
 export type OnAgentStart = (record: AgentRecord) => void;
@@ -255,6 +257,11 @@ interface SpawnOptions {
   onTextDelta?: (delta: string, fullText: string) => void;
   /** Called on streaming thinking deltas (before visible text) — see RunOptions.onThinkingDelta. */
   onThinkingDelta?: (delta: string, fullText: string) => void;
+  /**
+   * Open the git guard for one blocked call in this run (see
+   * {@link RunAgentOptions.allowGitOnce}). Default false keeps it closed.
+   */
+  allowGitOnce?: boolean;
   /** Called when the agent session is created (for accessing session stats). */
   onSessionCreated?: (session: AgentSession) => void;
   /** Called at the end of each agentic turn with the cumulative count. */
@@ -284,6 +291,13 @@ interface ResumeOptions {
    * record — the historical behavior.
    */
   isBackground?: boolean;
+  /**
+   * Keep `record.prompt` as-is instead of overwriting it with the resume prompt.
+   * Used by the early-return auto-steer: the steer prompt is a fixed "continue"
+   * instruction, and clobbering the parent's full task prompt would leave the
+   * NEXT early-return judgement nothing to judge "done" against.
+   */
+  preservePrompt?: boolean;
   /** Called on tool start/end with activity info (for streaming progress to UI). */
   onToolActivity?: (activity: ToolActivity) => void;
   /** Called on streaming thinking deltas (before visible text) — see RunOptions.onThinkingDelta. */
@@ -789,6 +803,11 @@ export class AgentManager {
         // spawn is reopening, and re-deriving it would lose the numbering.
         : options.reclaim?.handle ?? assignHandle(handleBase(type), this.takenHandles()),
       description: options.description,
+      // The parent's full task prompt, carried for the early-return gate: System 1
+      // needs the actual instruction ("〜書き直します" mid-work context) to tell a
+      // completion report from a "still working" declaration, and the 3-5 word
+      // `description` shown in the UI is too thin for that.
+      prompt,
       // Reclaimed here, or filled in below from `name` — in which case it must
       // see the handle this record just took, since both come out of the same
       // namespace.
@@ -987,6 +1006,11 @@ export class AgentManager {
         );
       }
       record.worktree = wt;
+      // Remember the repo the worktree belongs to, and the api used to rebuild
+      // it: a finished run deletes the directory, and resume has to put it back
+      // before the session (whose cwd is that path) runs again.
+      record.worktreeBase = baseCwd;
+      record.pi = pi;
       // workPath preserves subdirectory scoping for caller-supplied cwds: a
       // cwd deep in a monorepo maps to the same subdir inside the copy, not
       // the copied repo's root. Plain worktree spawns keep the historical
@@ -1041,6 +1065,7 @@ export class AgentManager {
       inheritContext: options.inheritContext,
       thinkingLevel: options.thinkingLevel,
       structuredOutput: options.structuredOutput,
+      allowGitOnce: options.allowGitOnce,
       // Stream idle timeout: abort a silently-hung upstream and let the
       // manager's stream retry auto-resend (see StreamIdleTimeoutGuard).
       streamIdleTimeoutMs: retrySettings.streamIdleTimeoutMs,
@@ -1117,18 +1142,26 @@ export class AgentManager {
             }
           }
         }
-        // Flush any steers that arrived before the session was ready
+        // Flush any steers that arrived before the session was ready. The git
+        // allowance that travelled with them is applied here, now that the
+        // session (and therefore its guard) exists.
         if (record.pendingSteers?.length) {
+          grantGitAllowance(session, record.pendingAllowGit);
           for (const msg of record.pendingSteers) {
             session.steer(msg).catch(() => {});
           }
           record.pendingSteers = undefined;
+          record.pendingAllowGit = undefined;
         }
         options.onSessionCreated?.(session);
       },
     })
-      .then(async ({ responseText, session, aborted, steered, failure, structuredJson, structuredRetried }) => {
+      .then(async ({ responseText, session, aborted, steered, failure, structuredJson, structuredRetried, startLen }) => {
         record.session = session;
+        // 早帰りゲート用のターン境界: 現ターン（この run が送った prompt 以降）のみを
+        // 判定対象にするための messages 長。resume が新たな assistant をコミットせず
+        // 終わっても、前ターンの古い空 assistant を拾わない（#144 と同型の契約）。
+        record.runStartLen = startLen;
         // フォールバックでモデルが切り替わっていたら表示を追随させる
         // （onSessionCreated 時のスナップショットは切替前のモデルのままなため）。
         // describeModel の2キーのみ上書きし、requested* は残す。
@@ -1388,6 +1421,7 @@ export class AgentManager {
           record.status = "completed";
           record.error = undefined;
           record.result = result.text;
+          record.runStartLen = result.startLen;
           record.completedAt = Date.now();
           this.abortOwnedChildren(record.id);
           return { succeeded: true, text: result.text };
@@ -1626,6 +1660,37 @@ export class AgentManager {
     const record = this.agents.get(id);
     if (!record?.session) return undefined;
 
+    // A finished run deletes its worktree directory, but the session's cwd is
+    // that absolute path. Rebuild it here — in the one place every resume route
+    // goes through (top-level, nested, workflow, early-return auto-steer) —
+    // rather than at each call site. Starting from the branch the last run
+    // committed to means the resumed agent still sees its own work.
+    //
+    // If it cannot be rebuilt, refuse: the session would otherwise write into a
+    // path that does not exist, and the next cleanup would find no changes and
+    // discard the work silently.
+    if (record.worktree) {
+      const restored = record.pi
+        ? await ensureWorktree(record.pi, record.worktreeBase ?? record.worktree.path, record.worktree)
+        : undefined;
+      if (restored) {
+        record.worktree = restored;
+      } else if (!existsSync(record.worktree.path)) {
+        record.status = "error";
+        record.error =
+          `Cannot resume: the isolated worktree at ${record.worktree.path} is gone and could not be rebuilt ` +
+          `(the branch may have been deleted, or git refused). Start a new agent instead — resuming would write into ` +
+          `a directory that no longer exists and the work would be discarded.`;
+        record.completedAt = Date.now();
+        this.onComplete?.(record);
+        // Return undefined, not the record: every caller already treats
+        // `undefined` as "the resume did not start" and reports it. Handing back
+        // a terminal error record makes the tool surfaces announce "resumed …"
+        // and re-register the agent as running.
+        return undefined;
+      }
+    }
+
     // Background resume: settle asynchronously and notify on completion exactly
     // like a background spawn, returning immediately with the record still
     // "running" — or "queued" when at the concurrency limit. Without it the
@@ -1644,11 +1709,22 @@ export class AgentManager {
       if (record.status === "running" || record.status === "queued") return undefined;
 
       record.isBackground = true;
+      // The resumed task replaces the old instruction as far as the early-return
+      // gate is concerned: the new prompt is what "done" will be judged against.
+      // The auto-steer path opts out — its prompt is boilerplate, and the parent's
+      // original task prompt must survive for the next gate round.
+      if (!options.preservePrompt) record.prompt = prompt;
       record.resultConsumed = false;
       record.result = undefined;
       record.error = undefined;
       record.completedAt = undefined;
       record.status = "queued";
+      // 親起点の resume（Agent ツール・RPC・メンション等）は新しいタスクの指示なので、
+      // 早帰りゲートの自動 Steer 回数をリセットする。さもないと一度上限に達した子が
+      // 永久にゲート対象外になり、次のタスクでもっと早帰りしても突っ返せなくなる。
+      // （自動 Steer 自身が発火させる resume は index.ts の resumeEarlyReturnRecord から
+      // manager.resume を直接呼ぶので、この resetEarlyReturnGate を通らない。）
+      resetEarlyReturnGate(record);
 
       const start = () => this.startResume(id, record, prompt, signal, options);
       if (occupiesPoolSlot(record) && !this.poolHasRoom()) {
@@ -1682,6 +1758,9 @@ export class AgentManager {
     record.completedAt = undefined;
     record.result = undefined;
     record.error = undefined;
+    if (!options?.preservePrompt) record.prompt = prompt;
+    // インライン resume も親起点の新しいタスク — 早帰りゲートのカウンタをリセットする。
+    resetEarlyReturnGate(record);
 
     // startResume と同じ: spawn と同じゲート（shouldRetry に一本化）で切断を
     // 自動再送する。設定は spawn 時と同じ configCwd から読む。structuredOutput
@@ -1697,7 +1776,7 @@ export class AgentManager {
     };
 
     try {
-      const { text, failure } = await resumeAgent(record.session, prompt, {
+      const { text, failure, startLen } = await resumeAgent(record.session, prompt, {
         streamIdleTimeoutMs: retrySettings.streamIdleTimeoutMs,
         onToolActivity: (activity) => {
           if (activity.type === "end") record.toolUses++;
@@ -1737,6 +1816,7 @@ export class AgentManager {
       record.status = finalFailure ? "error" : "completed";
       if (finalFailure) record.error = finalFailure;
       record.result = finalText;
+      record.runStartLen = startLen;
       record.completedAt = Date.now();
     } catch (err) {
       let finalErr: unknown = err;
@@ -1861,7 +1941,7 @@ export class AgentManager {
       },
       signal: abortController.signal,
     })
-      .then(async ({ text, failure }) => {
+      .then(async ({ text, failure, startLen }) => {
         let finalText = text;
         let finalFailure = failure;
         // spawn の .then と同じゲート。429 系はリトライ対象外。
@@ -1882,6 +1962,7 @@ export class AgentManager {
           if (finalFailure) record.error = finalFailure;
         }
         record.result = finalText;
+        record.runStartLen = startLen;
         record.completedAt ??= Date.now();
         settle();
         return finalText;

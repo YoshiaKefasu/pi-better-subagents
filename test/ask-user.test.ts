@@ -3,8 +3,7 @@
  *
  * Part A: ツールと待機状態マシン（fake manager、nested-todos.test.ts と同じ手触り）。
  * Part B: agent-runner の実ループ（session をモック）で、事故当初のシナリオ —
- *   「未完了 ToDo を残したまま質問した子が ToDo リマインドで急かされず、
- *     親の回答を次ターンのプロンプトとして再開する」
+ *   「質問した子が親の回答を次ターンのプロンプトとして再開する」
  *   を検証する。ここのループは nested-todos の実ストアと ask-user の実状態を使う。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -427,7 +426,7 @@ function makeSession(behave: (prompt: string) => Promise<void>) {
 }
 
 describe("ask_user — agent-runner loop integration", () => {
-  it("ask_user 中は ToDo リマインドを抑止し、回答を次ターンのプロンプトとして再開する", async () => {
+  it("ask_user 中は回答を待ち、回答を次ターンのプロンプトとして再開する", async () => {
     const prompts: string[] = [];
     let asked = false;
     const session = makeSession(async (prompt) => {
@@ -474,17 +473,15 @@ describe("ask_user — agent-runner loop integration", () => {
     );
     expect(sendMessage.mock.calls[0][0].content).toContain('steer_subagent(agent_id: "agent-1"');
 
-    // 未完了 ToDo があるのに、リマインドは送られていない（ここが本題）。
+    // 未完了 ToDo の有無に拘らず、質問中は結果を確定させない（ここが本題）。
     expect(prompts).toEqual(["タスクを実行して"]);
-    expect(prompts.some((p) => p.includes("ToDoまだまだ残ってます"))).toBe(false);
 
     // steer_subagent 経由の回答で再開。
     expect(deliverAskUserAnswer("agent-1", "B案でお願いします")).toBe(true);
     const result = await runPromise;
 
-    // 回答が次のターンのプロンプトとして実行され、リマインドは最終的に来ない。
+    // 回答が次のターンのプロンプトとして実行される。
     expect(prompts).toEqual(["タスクを実行して", "B案でお願いします"]);
-    expect(prompts.some((p) => p.includes("ToDoまだまだ残ってます"))).toBe(false);
     // 待機の解除は session.steer ではない（割り込む先のツール実行が無いため）。
     expect(session.steer).not.toHaveBeenCalled();
     expect(result.responseText).toContain("final report");
@@ -510,7 +507,7 @@ describe("ask_user — agent-runner loop integration", () => {
   });
 
   it("soft limit 到達で質問待機が飛ばされたら finally が待機を掃除する", async () => {
-    // max_turns に達すると待機ゲート（!softLimitReached）もナッジも飛ばされて
+    // max_turns に達すると待機ゲート（!softLimitReached）も飛ばされて
     // break する。このとき待機エントリが残ると GC までリークする。
     const prompts: string[] = [];
     const session = makeSession(async (prompt) => {
@@ -562,7 +559,6 @@ describe("ask_user — agent-runner loop integration", () => {
 
     expect(isAskUserWaiting("agent-1")).toBe(false);
     expect(prompts).toEqual(["タスクを実行して"]);
-    expect(prompts.some((p) => p.includes("ToDoまだまだ残ってます"))).toBe(false);
     expect(session.abort).toHaveBeenCalled();
     expect(result.responseText).toContain("asked and parked");
   });

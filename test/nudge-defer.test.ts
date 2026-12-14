@@ -28,7 +28,7 @@ vi.mock("../src/agent-runner.js", async () => {
 
 import { runAgent } from "../src/agent-runner.js";
 import subagentsExtension from "../src/index.js";
-import { ctx, flush, makePi, textOf } from "./helpers/boot-extension.js";
+import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 // NUDGE_HOLD_MS（200ms）より十分長い固定待機。通知の「不在」はポーリングで
 // 証明できないため、ホールド時間を上回る単発スリープで見る。
@@ -75,7 +75,15 @@ const settledPayload = {
 };
 
 describe("completion nudges are deferred while the parent is running", () => {
+  // このテスト群は早帰りゲートを通さない（System 1 未設定で fail-open する前提）。
+  // 開発機の実 ~/.pi/agent/subagents.json に systemOne があるとそれを拾ってしまい、
+  // 外部 HTTP 依存で結果がブレるため、cwd も agent dir も一時ディレクトリに隔離する。
+  let hermetic: Hermetic;
+  beforeEach(() => {
+    hermetic = hermeticDir({});
+  });
   afterEach(() => {
+    hermetic.restore();
     delete (globalThis as any)[Symbol.for("pi-subagents:manager")];
     vi.restoreAllMocks();
   });

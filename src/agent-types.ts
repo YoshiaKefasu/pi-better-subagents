@@ -85,9 +85,20 @@ export function registerAgents(userAgents: Map<string, AgentConfig>): void {
   }
 }
 
-/** Case-insensitive key resolution within a registry. */
+/**
+ * Resolve a registry key, letting a case-variant USER-DEFINED agent override an
+ * exact-match BUILT-IN default (see resolveUnambiguousKeyIn — the Windows
+ * filename case-insensitivity path). Exact non-default matches are returned as-is.
+ */
 function resolveKeyIn(registry: Map<string, AgentConfig>, name: string): string | undefined {
-  if (registry.has(name)) return name;
+  if (registry.has(name)) {
+    if (registry.get(name)?.isDefault !== true) return name;
+    const lower = name.toLowerCase();
+    const override = [...registry.keys()].find(
+      key => key.toLowerCase() === lower && registry.get(key)?.isDefault !== true,
+    );
+    return override ?? name;
+  }
   const lower = name.toLowerCase();
   for (const key of registry.keys()) {
     if (key.toLowerCase() === lower) return key;
@@ -131,9 +142,26 @@ export function getAvailableTypesIn(registry: Map<string, AgentConfig>): string[
  * case are reachable (`loadCustomAgents` keys by filename across three
  * directories), and picking whichever came first would silently dispatch a
  * different agent, model and tool policy than the caller meant.
+ *
+ * Exception (case-insensitive override): when the exact match is a BUILT-IN
+ * default but a case-variant key holds a USER-DEFINED agent, the user agent wins.
+ * On Windows the filename is case-insensitive, so a user file `explore.md`
+ * (declaring `name: explore`) lands in the registry under `explore` while the
+ * embedded default stays under `Explore`. An exact-only match would always hit
+ * the default and the local override would never be reachable — the author's
+ * `model:` / prompt / tools would silently do nothing. The override must be
+ * unambiguous (exactly one case-variant user agent), otherwise we keep the
+ * default rather than guess between two.
  */
 function resolveUnambiguousKeyIn(registry: Map<string, AgentConfig>, name: string): string | undefined {
-  if (registry.has(name)) return name;
+  if (registry.has(name)) {
+    if (registry.get(name)?.isDefault !== true) return name;
+    const lower = name.toLowerCase();
+    const override = [...registry.keys()].find(
+      key => key.toLowerCase() === lower && registry.get(key)?.isDefault !== true,
+    );
+    return override ?? name;
+  }
   const lower = name.toLowerCase();
   const matches = [...registry.keys()].filter(key => key.toLowerCase() === lower);
   return matches.length === 1 ? matches[0] : undefined;

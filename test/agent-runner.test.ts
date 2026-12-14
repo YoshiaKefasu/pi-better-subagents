@@ -234,6 +234,26 @@ describe("agent-runner final output capture", () => {
     expect(result.responseText).toBe("LOCKED");
   });
 
+  it("reports startLen so the early-return gate can bound itself to THIS turn", async () => {
+    // 早帰りゲートは record.runStartLen を startIndex として使い、前ターンの空
+    // assistant やエラー toolResult を拾わない。その境界が runAgent から返る
+    // startLen（プロンプト投入前の messages 長）であることを直接固定する。
+    const { session } = createSession("DONE");
+    // 既存履歴を持つセッション（resume 相当）を作る。
+    session.messages.push(
+      { role: "user", content: "previous turn" },
+      { role: "assistant", content: [{ type: "text", text: "" }] },
+    );
+    const before = session.messages.length;
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "Say DONE", { pi });
+
+    expect(result.startLen).toBe(before);
+    // 当該 run がプロンプトを送った後は必ず before より増えている。
+    expect(session.messages.length).toBeGreaterThan(before);
+  });
+
   it("binds extensions before prompting", async () => {
     const { session } = createSession("BOUND");
     createAgentSession.mockResolvedValue({ session });
@@ -1787,6 +1807,28 @@ describe("agent-runner async extension tool registration", () => {
     ).resolves.toBeUndefined();
   });
 
+  it("beforeToolCall refuses a subagent git write, through bash and powershell", async () => {
+    // The git guard is installed inside the scope hook's chain, so the shell
+    // tools have to be in scope for this to be about git rather than scope.
+    setup({ builtinToolNames: ["read", "bash", "powershell"] });
+    withExtensions({});
+    const { session } = createSession("OK");
+    createAgentSession.mockResolvedValue({ session });
+
+    await runAgent(ctx, "Explore", "go", { pi });
+
+    await expect(
+      session.agent.beforeToolCall?.({ toolCall: { name: "bash", arguments: { command: "git reset --hard" } } }),
+    ).resolves.toMatchObject({ block: true, reason: expect.stringContaining("【⚠️git操作ブロック】") });
+    await expect(
+      session.agent.beforeToolCall?.({ toolCall: { name: "powershell", arguments: { command: "git push" } } }),
+    ).resolves.toMatchObject({ block: true, reason: expect.stringContaining("【⚠️git操作ブロック】") });
+    // A read still runs, so the guard is not a blanket shell ban.
+    await expect(
+      session.agent.beforeToolCall?.({ toolCall: { name: "bash", arguments: { command: "git log --oneline -3" } } }),
+    ).resolves.toBeUndefined();
+  });
+
   it("beforeToolCall preserves a hook pi installed before us", async () => {
     setup();
     withExtensions({ "/ext/foo.ts": ["foo_tool"] });
@@ -2877,6 +2919,22 @@ describe("resolveDefaultModel", () => {
 
   it("returns undefined when neither a config model nor a parent model exists", () => {
     expect(resolveDefaultModel(undefined, registry([haiku]), undefined)).toBeUndefined();
+  });
+
+  it("walks the chain and returns the first AVAILABLE model when the head is unregistered", () => {
+    // Head (`anthropic/claude-haiku-4-5`) has no auth; the second entry does.
+    // The chain must be walked rather than failing on the head (#2564).
+    const flash = { provider: "cli-router", id: "sensenova-6.8-flash" } as any;
+    const r = registry([flash]);
+    expect(resolveDefaultModel(parent, r, "anthropic/claude-haiku-4-5, cli-router/sensenova-6.8-flash"))
+      .toEqual(flash);
+  });
+
+  it("returns undefined when the whole chain is unavailable (never falls back to parent)", () => {
+    const r = registry([haiku]);
+    expect(
+      resolveDefaultModel(parent, r, "openai/gpt-9, anthropic/nope"),
+    ).toBeUndefined();
   });
 });
 

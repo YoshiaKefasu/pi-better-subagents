@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { guardModelLock, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "../src/invocation-config.js";
+import { buildResolvedModelAndFallbacks, guardModelLock, resolveAgentInvocationConfig, resolveChainModel, resolveModelWithFrontmatterFallbacks } from "../src/invocation-config.js";
 import type { ModelRegistry } from "../src/model-resolver.js";
 import type { AgentConfig } from "../src/types.js";
 
@@ -202,6 +202,88 @@ describe("resolveModelWithFrontmatterFallbacks", () => {
     expect(resolveModelWithFrontmatterFallbacks("provider/A", undefined)).toBeUndefined();
     expect(resolveModelWithFrontmatterFallbacks("provider/A", "")).toBeUndefined();
     expect(resolveModelWithFrontmatterFallbacks(undefined, undefined)).toBeUndefined();
+  });
+});
+
+describe("resolveChainModel", () => {
+  // Haiku is the common frontmatter head that has no auth in the target env;
+  // flash is a registered model the chain should resolve to instead (#2564).
+  const HAIKU = { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku" };
+  const FLASH = { provider: "cli-router", id: "sensenova-6.8-flash", name: "SenseNova Flash" };
+  const OPUS = { provider: "anthropic", id: "claude-opus-4-6", name: "Opus" };
+
+  /** Registry that only knows the given models. */
+  function registryOf(models: any[]): ModelRegistry {
+    const byKey = new Map(models.map(m => [`${m.provider}/${m.id}`, m]));
+    return {
+      find: (_p: string, _id: string) => byKey.get(`${_p}/${_id}`) ?? undefined,
+      getAvailable: () => models,
+    } as ModelRegistry;
+  }
+
+  it("resolves the head when it is available", () => {
+    const r = registryOf([HAIKU]);
+    expect(resolveChainModel("anthropic/claude-haiku-4-5, cli-router/sensenova-6.8-flash", r))
+      .toEqual({ resolved: HAIKU, fallbacks: ["cli-router/sensenova-6.8-flash"] });
+  });
+
+  it("skips an unregistered head and adopts the next available chain entry", () => {
+    // The branch the requirement is about: an unresolvable head must not fail
+    // the whole call when a later chain entry is registered.
+    const r = registryOf([FLASH]);
+    expect(resolveChainModel("anthropic/claude-haiku-4-5, cli-router/sensenova-6.8-flash", r))
+      .toEqual({ resolved: FLASH, fallbacks: [] });
+  });
+
+  it("returns undefined when no chain entry is available", () => {
+    const r = registryOf([HAIKU]);
+    expect(resolveChainModel("openai/gpt-9, anthropic/nope", r)).toBeUndefined();
+  });
+
+  it("does not include entries before the adopted one in fallbacks", () => {
+    // An entry that already failed to resolve is never retried at switch time.
+    const r = registryOf([OPUS]);
+    expect(resolveChainModel("anthropic/claude-haiku-4-5, anthropic/claude-opus-4-6", r))
+      .toEqual({ resolved: OPUS, fallbacks: [] });
+  });
+
+  it("returns undefined for an empty chain", () => {
+    expect(resolveChainModel("", registryOf([HAIKU]))).toBeUndefined();
+  });
+});
+
+describe("buildResolvedModelAndFallbacks", () => {
+  const HAIKU = { provider: "anthropic", id: "claude-haiku-4-5", name: "Haiku" };
+
+  it("combines the chain tail with a de-duplicated frontmatter chain", () => {
+    // params.model "A, B" → A adopted; tail [B]; frontmatter "B, C" → C added (B dup).
+    const built = buildResolvedModelAndFallbacks(
+      { resolved: HAIKU, fallbacks: ["provider/B"] },
+      "provider/A, provider/B",
+      "provider/B, provider/C",
+    );
+    expect(built.model).toBe(HAIKU);
+    expect(built.fallbacks).toEqual(["provider/B", "provider/C"]);
+  });
+
+  it("omits the frontmatter chain already present in the model input", () => {
+    // No params.model → modelInput is the frontmatter chain; A adopted, tail [B];
+    // frontmatter "A, B" adds nothing new (both seen) → tail stays [B].
+    const built = buildResolvedModelAndFallbacks(
+      { resolved: HAIKU, fallbacks: ["provider/B"] },
+      "provider/A, provider/B",
+      "provider/A, provider/B",
+    );
+    expect(built.fallbacks).toEqual(["provider/B"]);
+  });
+
+  it("returns undefined fallbacks when nothing remains", () => {
+    const built = buildResolvedModelAndFallbacks(
+      { resolved: HAIKU, fallbacks: [] },
+      "provider/A",
+      undefined,
+    );
+    expect(built.fallbacks).toBeUndefined();
   });
 });
 

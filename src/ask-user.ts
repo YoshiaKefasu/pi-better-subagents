@@ -10,16 +10,11 @@ import { type NestedTodoManager, resolveNestedTodoKey } from "./nested-todos.js"
  * ただし注入は depth 1（トップレベル子）のみ: 孫（depth ≥ 2）は親エージェントに
  * 自律的に結果を返す契約であり、親エージェントはツール実行中で回答できないため。
  *
- * なぜ必要か: 子エージェントが判断に迷って質問文を出力しても、未完了 ToDo が
- * 残っていると ToDo リマインド（buildTodoNudgePrompt）が「早帰り」と誤判定して
- * 作業続行を迫り、ユーザーの回答を待てず独断で作業を進めてしまう。ask_user は
- * 「質問したら止まる」ことをツール契約にすることでこれを防ぐ。
- *
  * 流れ:
  *   1. 子が ask_user を呼ぶ → startAskUserWaiting で待機登録 + onQuestion で
  *      親セッションへ通知（pi.sendMessage, deliverAs "steer"）。
- *   2. agent-runner のループは isAskUserWaiting を見て ToDo リマインドを
- *      スキップし、waitForAskUserAnswer で回答を待つ。
+ *   2. agent-runner のループは isAskUserWaiting を見て結果を確定させず、
+ *      waitForAskUserAnswer で回答を待つ。
  *   3. 親（またはユーザー）が steer_subagent(agent_id, message) で回答すると
  *      deliverAskUserAnswer が待機 Promise を解決し、回答が次ターンの
  *      プロンプトとして実行される（セッション steer ではない）。

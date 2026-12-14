@@ -390,7 +390,7 @@ describe("subagent_todo — lifecycle with AgentManager", () => {
   });
 });
 
-describe("getUnfinishedTodos — 未完了検知（runner のリマインド継続用）", () => {
+describe("getUnfinishedTodos — 未完了検知", () => {
   it("pending / in_progress だけ返し、completed を除外する", async () => {
     const manager = makeFakeManager();
     const tool = subagent(manager, "unf-1");

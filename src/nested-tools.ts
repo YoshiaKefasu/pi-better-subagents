@@ -16,7 +16,7 @@ import {
   resolveTypeIn,
 } from "./agent-types.js";
 import { loadCustomAgents } from "./custom-agents.js";
-import { applyResumeModel, guardModelLock, isolationParam, resolveAgentInvocationConfig, resolveModelWithFrontmatterFallbacks } from "./invocation-config.js";
+import { applyResumeModel, buildResolvedModelAndFallbacks, guardModelLock, isolationParam, resolveAgentInvocationConfig, resolveChainModel } from "./invocation-config.js";
 import { parseModelChain } from "./model-fallback-chain.js";
 import { resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
@@ -96,7 +96,7 @@ export interface NestedAgentManager {
     onSpawned?: (id: string) => void,
   ): Promise<{ id: string; record: AgentRecord }>;
   getRecord(id: string): AgentRecord | undefined;
-  resume(id: string, prompt: string, signal?: AbortSignal): Promise<AgentRecord | undefined>;
+  resume(id: string, prompt: string, signal?: AbortSignal, options?: { isBackground?: boolean }): Promise<AgentRecord | undefined>;
 }
 
 export interface NestedToolContext {
@@ -274,22 +274,20 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       let model = ctx.model;
       let modelFallbacks: string[] | undefined;
       if (invocation.modelInput) {
-        // カンマ連鎖時は先頭のみ解決し、残りはフォールバック先として渡す。
-        const chain = parseModelChain(invocation.modelInput);
-        const resolvedModel = resolveModel(chain[0] ?? invocation.modelInput, ctx.modelRegistry);
-        if (typeof resolvedModel === "string") {
-          // params.model と frontmatter 由来のどちらでも、指定モデルが解決不能なら
-          // 親モデルへ黙ってフォールバックせず明示エラーを返す（#2564 の素通り防止）。
-          return textResult(resolvedModel, true);
-        } else {
-          model = resolvedModel;
-          // params.model 指定時も frontmatter 連鎖を重複排除して連結（top-level
-          // Agent ツールと同一動作。パイプライン整合性）。
-          modelFallbacks = resolveModelWithFrontmatterFallbacks(
-            invocation.modelInput,
-            config?.model,
-          );
+        // 連鎖（カンマ区切り）を先頭から順に解決し、最初に登録済みのモデルを採用する。
+        // 連鎖全体が失敗した場合のみ明示エラーを返す（#2564 の素通り防止は残す）。
+        const chainResolved = resolveChainModel(invocation.modelInput, ctx.modelRegistry);
+        if (chainResolved === undefined) {
+          const chainHead = parseModelChain(invocation.modelInput)[0] ?? invocation.modelInput;
+          return textResult(resolveModel(chainHead, ctx.modelRegistry), true);
         }
+        const built = buildResolvedModelAndFallbacks(
+          chainResolved,
+          invocation.modelInput,
+          config?.model,
+        );
+        model = built.model;
+        modelFallbacks = built.fallbacks;
       }
 
       // allowModelFallback === false で frontmatter がモデルを固定しているなら、
@@ -471,10 +469,32 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
       agent_id: Type.String(),
       message: Type.String(),
     }),
-    execute: async (_toolCallId, params) => {
+    execute: async (_toolCallId, params, _signal) => {
       const record = context.manager.getRecord(params.agent_id);
-      if (!ownsRecord(record, context.parentAgentId) || record.status !== "running") {
+      if (!ownsRecord(record, context.parentAgentId)) {
         return textResult(`Running nested agent not found or not owned by this parent: "${params.agent_id}".`, true);
+      }
+      if (record.status === "queued") {
+        return textResult(`Nested agent "${params.agent_id}" is still queued and cannot be steered yet.`, true);
+      }
+      // A finished child (completed / stopped / error / aborted) is resumed in the
+      // background with the message as its next prompt, so a parent can keep
+      // delegating follow-up work to it without a separate resume call.
+      if (record.status !== "running") {
+        if (!record.session) {
+          return textResult(
+            `Nested agent "${params.agent_id}" is ${record.status} and its session is no longer held, so it cannot be resumed with steer_subagent.`,
+            true,
+          );
+        }
+        try {
+          const resumed = await context.manager.resume(params.agent_id, params.message, undefined, { isBackground: true });
+          return resumed
+            ? textResult(`Steering message sent to nested agent ${params.agent_id}. The agent has resumed work.`)
+            : textResult(`Failed to resume nested agent "${params.agent_id}" to deliver the steering message.`, true);
+        } catch (err) {
+          return textResult(`Failed to resume nested agent: ${err instanceof Error ? err.message : String(err)}`, true);
+        }
       }
       // Session not ready yet — queue the steer. The manager flushes pending
       // steers when the session is created (same contract as the top-level tool).

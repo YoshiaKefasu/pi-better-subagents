@@ -135,6 +135,61 @@ export function resolveAgentInvocationConfig(
 }
 
 /**
+ * モデル連鎖（カンマ区切り）を先頭から順に resolveModel し、最初に解決できた
+ * モデルと残りのフォールバック候補を返す。全員解決不能なら undefined。
+ *
+ * #2564 の「未登録モデルで即死しない」要件のための共通 helper:
+ * - 先頭（params.model または frontmatter の第1モデル）が未登録でも、
+ *   連鎖内の後続モデル（例: sensenova-6.8-flash）が登録済みならそれを採用する。
+ * - 連鎖全体が失敗した場合のみ undefined を返し、呼び出し側がエラー化または
+ *   resolveDefaultModel（親モデル）へのフォールバックを判断する。
+ *
+ * resolved !== undefined のとき fallbacks は「採用モデルより後ろの全候補」。
+ * 採用モデルより前の未解決モデルはスキップされ、fallbacks には含まれない。
+ * （既に解決失敗したモデルへ切替時に再挑戦しても無駄なため）。
+ */
+export function resolveChainModel(
+  modelInput: string,
+  modelRegistry: ModelRegistry,
+): { resolved: Model<any>; fallbacks: string[] } | undefined {
+  const chain = parseModelChain(modelInput);
+  if (chain.length === 0) return undefined;
+  for (let i = 0; i < chain.length; i++) {
+    const resolved = resolveModel(chain[i], modelRegistry);
+    if (typeof resolved !== "string") {
+      return { resolved, fallbacks: chain.slice(i + 1) };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * resolveChainModel の結果から最終的な実行モデルとフォールバック連鎖を組み立てる。
+ *
+ * - 採用モデルより後ろの連鎖残りをフォールバック先にする。
+ * - frontmatter `model:` 連鎖も重複排除して足す（params.model が modelInput に
+ *   優先された場合、frontmatter 連鎖は modelInput に現れないため）。
+ * - 空になった場合は undefined（呼び出し側は「フォールバック無し」扱い）。
+ */
+export function buildResolvedModelAndFallbacks(
+  chainResolved: { resolved: Model<any>; fallbacks: string[] },
+  modelInput: string,
+  frontmatterModel: string | undefined,
+): { model: Model<any>; fallbacks: string[] | undefined } {
+  const seen = new Set<string>(parseModelChain(modelInput));
+  const tail = [...chainResolved.fallbacks];
+  for (const entry of parseModelChain(frontmatterModel ?? "")) {
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    tail.push(entry);
+  }
+  return {
+    model: chainResolved.resolved,
+    fallbacks: tail.length > 0 ? tail : undefined,
+  };
+}
+
+/**
  * 実行モデルの後ろへフォールバック候補を連結する（全 spawn 経路共通の helper）。
  *
  * `modelInput`（params.model が優先された実効連鎖）の先頭が実行モデル、残りが
