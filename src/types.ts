@@ -187,6 +187,14 @@ export interface AgentRecord {
    */
   alias?: string;
   description: string;
+  /**
+   * The full prompt the parent passed at spawn (or on the latest resume) — the
+   * verbatim task instruction the child is working from. The early-return gate
+   * sends this to System 1 instead of the 3-5 word `description`, which alone is
+   * too thin to tell a "〜します" mid-work declaration from a real completion
+   * report.
+   */
+  prompt: string;
   status: "queued" | "running" | "completed" | "steered" | "aborted" | "stopped" | "error";
   result?: string;
   error?: string;
@@ -204,8 +212,58 @@ export interface AgentRecord {
   resultConsumed?: boolean;
   /** Steering messages queued before the session was ready. */
   pendingSteers?: string[];
+  /**
+   * Git allowance queued alongside {@link pendingSteers}.
+   *
+   * A steer can arrive before the session exists (`record.session` undefined),
+   * and the guard is installed on the session — so the intent has to wait with
+   * the message and be applied by whoever flushes the queue.
+   */
+  pendingAllowGit?: boolean;
+  /**
+   * How many automatic "continue" steers the early-return gate has sent to this
+   * agent (0 = none). Compared against `earlyReturnMaxSteers` to fall through to
+   * the parent instead of looping forever.
+   */
+  earlyReturnSteers?: number;
+  /**
+   * Set once the early-return gate has hit its steer cap and stamped an
+   * "早帰り検知（上限到達）" note onto `result`, so the note is added exactly
+   * once even though every later gate pass re-enters this path.
+   */
+  earlyReturnExhaustedNoted?: boolean;
+  /**
+   * 空ターン（本文空＋toolCall無し）バケツの通算回数。
+   *
+   * System 1 の INCOMPLETE（{@link earlyReturnSteers}）とは質が違う（上流の空応答）
+   * ため独立したバケツで数え、6 回の意味的予算を消費させない。
+   */
+  emptyTurnSteers?: number;
+  /** 空ターンバケツの連続回数。空ターンでないターンが確定すると 0 に戻る。 */
+  emptyTurnStreak?: number;
+  /** 空ターンバケツの上限到達注記を 1 度載せたか（重複防止）。 */
+  emptyTurnExhaustedNoted?: boolean;
+  /**
+   * Boundary of the latest run/resume's own output — the `session.messages.length`
+   * captured before the prompt went out (from {@link RunResult.startLen}). The
+   * early-return gate passes this as `startIndex` so an empty final turn is only
+   * attributed to the current turn, never to a stale empty assistant from an
+   * earlier turn.
+   */
+  runStartLen?: number;
   /** Worktree info if the agent is running in an isolated worktree. */
   worktree?: { path: string; branch: string; baseSha: string; workPath: string };
+  /**
+   * Repo the {@link worktree} belongs to. Cleanup deletes the directory when a
+   * run ends, so a resume has to rebuild it — and rebuilding needs a cwd inside
+   * that repo (a caller-supplied cwd can target a different one).
+   */
+  worktreeBase?: string;
+  /**
+   * The pi api that created this agent's worktree. Kept so a resume can rebuild
+   * the directory (see {@link worktreeBase}) without every caller passing it.
+   */
+  pi?: import("@earendil-works/pi-coding-agent").ExtensionAPI;
   /** Worktree cleanup result after agent completion. */
   worktreeResult?: { hasChanges: boolean; branch?: string };
   /** The tool_use_id from the original Agent tool call. */

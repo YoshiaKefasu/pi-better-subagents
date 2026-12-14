@@ -118,6 +118,52 @@ export async function createWorktree(
 }
 
 /**
+ * Re-create a worktree whose directory was removed.
+ *
+ * `cleanupWorktree` deletes the directory when a run ends, but the agent's
+ * session keeps pointing at that absolute path — so simply resuming it leaves
+ * the agent writing into a path that no longer exists, and the next cleanup
+ * finds nothing to save (`existsSync` false → "no changes"). Recreating the
+ * directory at the same path makes the session's cwd valid again.
+ *
+ * Starts from the branch the previous run committed to when there is one, so a
+ * resumed agent sees the work it already did; otherwise from HEAD.
+ *
+ * Returns undefined when the path is already there (nothing to do) or when git
+ * refuses (not a repo anymore). A caller that still has no directory at the path
+ * must refuse the resume: the session's cwd would point at nothing, and the next
+ * cleanup would find no changes and discard the work.
+ */
+export async function ensureWorktree(
+  pi: ExtensionAPI,
+  cwd: string,
+  worktree: WorktreeInfo,
+): Promise<WorktreeInfo | undefined> {
+  if (existsSync(worktree.path)) return undefined;
+  try {
+    // Detached on purpose: `git worktree add <path> <branch>` fails when the
+    // branch is checked out elsewhere, and it would also MOVE the branch ref,
+    // pointing the parent's branch at the resumed run's commits. A detached
+    // checkout of the branch's commit shows the agent its own work without
+    // touching the branch at all.
+    // `rev-parse` exits non-zero for a missing ref, and `git()` throws on that,
+    // so it is asked directly rather than through the throw-on-error helper.
+    const probe = await pi.exec("git", ["rev-parse", "--verify", "--quiet", worktree.branch], {
+      cwd,
+      timeout: 10_000,
+    });
+    const branchExists = !probe.killed && probe.code === 0 && probe.stdout.trim() !== "";
+    const startPoint = branchExists ? worktree.branch : "HEAD";
+    await git(pi, cwd, ["worktree", "add", "--detach", worktree.path, startPoint], 30_000);
+    if (!existsSync(worktree.path)) return undefined;
+    const baseSha = await git(pi, worktree.path, ["rev-parse", "HEAD"], 5_000);
+    return { ...worktree, baseSha: baseSha || worktree.baseSha };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
  * Clean up a worktree after agent completion.
  * - If no changes: remove worktree entirely.
  * - If changes exist: create a branch, commit changes, return branch info.

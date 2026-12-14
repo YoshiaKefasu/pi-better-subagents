@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   cleanupWorktree,
   createWorktree,
+  ensureWorktree,
   isWorktreeIsolationEnabled,
   pruneWorktrees,
   setWorktreeIsolationEnabled,
@@ -497,5 +498,95 @@ describe("worktree isolation switch", () => {
       pruneWorktrees(repoDir);
       rmSync(repoDir, { recursive: true, force: true });
     }
+  });
+});
+
+
+describe("ensureWorktree — 完了時に消えた worktree を resume 前に復元する", () => {
+  let repo: string;
+
+  beforeEach(() => {
+    repo = mkdtempSync(join(tmpdir(), "pi-wt-restore-"));
+  });
+  afterEach(() => {
+    rmSync(repo, { recursive: true, force: true });
+  });
+
+  /**
+   * exec スタブ: `worktree add <path>` で本物のディレクトリを作る。
+   * `branchSha` を渡すとそのブランチが存在するものとして振る舞う。
+   */
+  function stubPi(branchSha: string | undefined) {
+    const calls: string[][] = [];
+    const pi = {
+      exec: async (cmd: string, args: string[]) => {
+        calls.push([cmd, ...args]);
+        if (args[0] === "rev-parse" && args.includes("--verify")) {
+          return branchSha
+            ? { code: 0, stdout: `${branchSha}\n`, stderr: "" }
+            : { code: 1, stdout: "", stderr: "" };
+        }
+        if (args[0] === "worktree" && args[1] === "add") {
+          mkdirSync(args[3]!, { recursive: true });
+        }
+        return { code: 0, stdout: branchSha ?? "abc123", stderr: "" };
+      },
+    } as unknown as Parameters<typeof ensureWorktree>[0];
+    return { pi, calls };
+  }
+
+  it("ディレクトリが残っていれば何もしない", async () => {
+    const path = join(repo, "wt-abc");
+    mkdirSync(path, { recursive: true });
+    const { pi, calls } = stubPi("abc");
+
+    const restored = await ensureWorktree(pi, repo, {
+      path,
+      branch: "pi-agent/abc",
+      baseSha: "deadbeef",
+      workPath: path,
+    });
+
+    expect(restored).toBeUndefined();
+    expect(calls).toHaveLength(0);
+  });
+
+  it("ブランチが残っていれば、そのコミットを detached で出して作り直す", async () => {
+    const path = join(repo, "wt-abc");
+    const { pi, calls } = stubPi("sha-from-branch");
+
+    const restored = await ensureWorktree(pi, repo, {
+      path,
+      branch: "pi-agent/abc",
+      baseSha: "deadbeef",
+      workPath: path,
+    });
+
+    // ブランチの存在確認をしてから、detached で作業ツリーを出す
+    // （`worktree add <path> <branch>` だとブランチが checkout 中の時に失敗し、
+    //  成功してもブランチ ref を動かしてしまう）。
+    expect(calls[0]?.slice(0, 3)).toEqual(["git", "rev-parse", "--verify"]);
+    expect(calls[1]).toEqual([
+      "git", "worktree", "add", "--detach", path, "pi-agent/abc",
+    ]);
+    expect(existsSync(path)).toBe(true);
+    expect(restored?.path).toBe(path);
+    expect(restored?.baseSha).toBe("sha-from-branch");
+  });
+
+  it("ブランチが無ければ HEAD から作る", async () => {
+    const path = join(repo, "wt-clean");
+    const { pi, calls } = stubPi(undefined);
+
+    const restored = await ensureWorktree(pi, repo, {
+      path,
+      branch: "pi-agent/clean",
+      baseSha: "deadbeef",
+      workPath: path,
+    });
+
+    expect(calls[1]).toEqual(["git", "worktree", "add", "--detach", path, "HEAD"]);
+    // ブランチが無いので HEAD から。baseSha は復元後の HEAD。
+    expect(restored?.baseSha).toBe("abc123");
   });
 });
